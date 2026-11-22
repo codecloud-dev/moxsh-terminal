@@ -49,6 +49,8 @@ fun GlassButton(
             )
             .border(1.dp, GlassTokens.stroke, RoundedCornerShape(12.dp))
             .clickable(enabled = enabled, onClick = onClick)
+            // Material 3 最小触控目标 48dp：文字视觉尺寸不变，只抬高可点区域。
+            .defaultMinSize(minHeight = 48.dp)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -65,6 +67,8 @@ fun GlassChip(label: String, selected: Boolean, modifier: Modifier = Modifier, o
             .background(if (selected) Color.White.copy(alpha = 0.26f) else GlassTokens.surfaceTint)
             .border(1.dp, GlassTokens.stroke, RoundedCornerShape(999.dp))
             .clickable(onClick = onClick)
+            // Material 3 最小触控目标 48dp。
+            .defaultMinSize(minHeight = 48.dp)
             .padding(horizontal = 13.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
     ) {

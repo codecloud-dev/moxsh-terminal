@@ -8,3 +8,5 @@
 .externalNativeBuild
 .cxx
 release.jks
+# cargo-ndk 生成的 JNI 产物，构建时产出，不入库
+**/jniLibs/**/*.so
