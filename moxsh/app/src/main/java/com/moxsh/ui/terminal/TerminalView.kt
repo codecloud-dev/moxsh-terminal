@@ -29,11 +29,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextRange
@@ -42,6 +44,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.moxsh.cloud.CommandHistoryStore
 import com.moxsh.core.TerminalCore
 import com.moxsh.shared.ExecutionEngine
 import com.moxsh.ui.component.ClearContentSurface
@@ -188,7 +191,11 @@ fun TerminalScreen(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
+    val ctx = LocalContext.current
     val fontSizePx = with(density) { fontSizeSp.sp.toPx() }
+
+    // Ctrl-R 历史面板（打开时冻结终端输入，选中命令回填 PTY）。
+    var historyOpen by remember { mutableStateOf(false) }
 
     // 等宽 Paint：cell 尺寸由真实字形 advance/fontSpacing 测量，保证 cols/rows 与绘制一致
     val paint = remember(fontSizePx) {
@@ -232,6 +239,11 @@ fun TerminalScreen(
     /** 发送一个字符：应用 Ctrl/Alt 修饰态，生效后回调复位。 */
     fun sendChar(ch: Char) {
         when {
+            // Ctrl-R：本地命令历史模糊搜索（ExtraKeys 的 Ctrl 修饰路径）
+            ctrlActive && ch.equals('r', ignoreCase = true) -> {
+                historyOpen = true
+                onModifiersConsumed(true, false)
+            }
             // 回车统一映射 CR（VT 语义）
             ch == '\n' || ch == '\r' -> sendToSession(sessionId, "\r")
             // Ctrl 修饰：字符与 0x1f 位与得控制码（Ctrl+C=0x03 等）
@@ -309,6 +321,11 @@ fun TerminalScreen(
                         Key.Enter, Key.NumPadEnter -> { sendToSession(sessionId, "\r"); true }
                         Key.Tab -> { sendToSession(sessionId, "\t"); true }
                         Key.Escape -> { sendToSession(sessionId, "\u001b"); true }
+                        // 物理键盘 Ctrl-R：弹出历史搜索，不把 0x12 写进 PTY
+                        Key.R -> if (ev.isCtrlPressed) {
+                            historyOpen = true
+                            true
+                        } else false
                         else -> false // 其余按键交给焦点系统/输入框
                     }
                 }
@@ -408,6 +425,19 @@ fun TerminalScreen(
                     .size(1.dp)
                     .focusRequester(focusRequester),
             )
+
+            // Ctrl-R 历史面板：只读取本地历史，不联网；选中即回填 PTY 并执行。
+            if (historyOpen) {
+                HistorySearchSheet(
+                    history = remember(ctx, historyOpen) { CommandHistoryStore.allHistory(ctx) },
+                    onDismiss = { historyOpen = false },
+                    onPick = { cmd ->
+                        historyOpen = false
+                        keyboard?.hide()
+                        sendToSession(sessionId, cmd + "\r")
+                    },
+                )
+            }
         }
     }
 }

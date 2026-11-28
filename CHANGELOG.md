@@ -25,6 +25,8 @@
   - **鼠标事件真正可用**：`TerminalView` 在程序开启 `?1000` 时把点按按 SGR 1006 编码（`ESC[<Cb;Cx;Cy M/m`，含 Ctrl/Alt/Shift 修饰位）发回 PTY，关闭时维持抓焦点拉键盘——解「识别了鼠标开关但事件全丢」。
   - **括号粘贴**：`ExecutionEngine.paste()` 在 `?2004` 开启时自动用 `ESC[200~…ESC[201~` 包裹，避免 vim 把粘贴误判为快捷键。
   - **OSC 7 CWD / OSC 52 剪贴板**：内核解析结果可被 UI 读取（剪贴板取后清空，消费语义）。
+- **Ctrl-R 命令历史模糊搜索（full1:760）**：新增 `FuzzyHistory.kt`（子序列匹配 + 连续/词首/前缀/完全相等评分，返回高亮下标）与 `HistorySearchSheet.kt`——ExtraKeys 的 Ctrl+R 与物理键盘 Ctrl+R 都能唤起，空查询显示最近命令，↑↓ 选择、Enter 直接回填 PTY 执行、Esc 关闭，命中字符高亮。配套 `CommandHistoryStore` 新增与云同步无关的本地历史（filesDir/command_history.jsonl，上限 1000 条），解决「只在开着云同步时才有历史」的断点。
+- **Termux 一键迁移（full3:204）**：新增 `TermuxImporter.kt`，只读扫描旧 `~/.termux/colors.properties`、`termux.properties` 与 `$PREFIX/var/lib/dpkg/status`（回退 `installed-packages.txt`），生成可预览的 `ImportPlan`；`apply()` 把配色/行为项/包清单写入 MoX 环境，不支持的键明确提示而非静默丢弃，包清单只导名字、不自动 apt install。
 
 ### 修复
 
@@ -38,7 +40,8 @@
 - `OfflineKnowledge.kt`：**EXIT=0**，16 项检索 / RAG 运行时断言全过；`SkillSystem.augmentWithOfflineKnowledge` 5 项断言全过。
 - `AiClient.kt` 改造后真编译 **EXIT=0**，`AgentTools.kt`（含 shared 桩）真编译 **EXIT=0**，取消 / 退避 4 项运行时断言全过。
 - CI 6 项 Kotlin 静态自检（词法 / Compose 配对 / SDK 边界 / 工具链 / 清单权限 / 密钥扫描）：**全部 EXIT=0**。
-- 完整 Android 构建 `gradle --no-daemon compileDebugKotlin --offline`：**BUILD SUCCESSFUL（EXIT=0，183 tasks）**，全部 Kotlin 改动真机编译链通过。
+- `FuzzyHistory.kt` 真编译 **EXIT=0**，13 项子序列/评分/排序断言全过；`TermuxImporter.kt` 真编译 **EXIT=0**，15 项解析/分流/回退/落盘断言全过。
+- 完整 Android 构建 `gradle --no-daemon compileDebugKotlin --offline`：**BUILD SUCCESSFUL（EXIT=0，183 tasks）**，全部 Kotlin 改动真机编译链通过（含新增 Ctrl-R 面板与本地历史）。
 - JNI 桥接 `bridge.cpp` 以 g++ `-fsyntax-only` 验证新增 3 个 C-ABI 转发：**EXIT=0**。
 
 ## [1.0.3] - 2026-11-21

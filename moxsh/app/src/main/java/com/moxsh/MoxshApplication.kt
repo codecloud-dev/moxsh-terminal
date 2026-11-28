@@ -52,9 +52,10 @@ class MoxshApplication : Application() {
         // 委托 terminal-core ProotNative 的 JNI 实现）
         ProotManager.init(this)
 
-        // 云同步命令捕获（云同步 MVP）：仅「已登录 + 用户开启」时入队；
+        // 命令捕获：本地历史无条件落盘（Ctrl-R 搜索用），云队列仅「已登录 + 用户开启」时入队；
         // 捕获在输入写入 PTY 成功后透传，任何异常不影响终端输入主路径。
         ExecutionEngine.inputRecorder = { data ->
+            runCatching { CommandHistoryStore.recordLocal(this, data) }
             if (MoxshPrefs.cloudSync(this) && SessionStore.isLoggedIn(this)) {
                 runCatching { CommandHistoryStore.onInput(this, data) }
             }
