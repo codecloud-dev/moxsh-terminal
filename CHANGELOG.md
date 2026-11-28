@@ -11,6 +11,24 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **OSC 7 / 8 / 133 内核解析**：`parser.rs` 现识别 OSC 7（CWD 通知，写入 `Screen.cwd`）、OSC 8（超链接区间，`Screen` 独立表记录行/列范围与 URI——Cell 固定 16 字节不加字段）、OSC 133（shell 集成：`A`/`B`/`C` 分段标记与 `D` 退出码）。为「点击命令跳到输出开头」、超链接点击、CWD 显示提供数据基础。
+- **SGR 1006 鼠标事件解码**：新增 `MouseEvent` 与 `decode_sgr_mouse()`，把 `ESC [ < Cb;Cx;Cy M/m` 解码为按键 / 坐标 / 修饰键事件（内核侧已就位，App 输入层接线续做）。
+- **asciinema v2 `.cast` 录制 / 回放**：新增零依赖 `cast.rs`——`CastWriter`（输出 / 输入 / resize 事件按时间窗记录）与 `Cast`（解析、`events_until(t)`、`duration()`），为「bug 现场录一段」与教学回放打底。
+- **一键诊断反馈包**：新增 `BugReport.kt`，本地生成可粘贴的 issue 文本（应用版本 / 架构 / Android 版本 / 最后 200 行输出 / 相关配置 / 仓库入口），默认对 token / 邮箱 / 中国大陆手机号脱敏，全程不联网、不上传，隐私可控。
+
+### 修复
+
+- **DECSC/DECRC 光标保存恢复丢失 SGR**：`save_cursor` / `restore_cursor` 原先只存位置，vim 等应用切回备用屏后颜色 / 粗体错乱。现同时保存 / 恢复前景色、背景色与属性位（回归 `save_restore_cursor_preserves_sgr`）。
+
+### 验证
+
+- `cargo test --lib`：**84 passed / 0 failed**（升级前 79，新增 OSC 鼠标 / DECSC SGR / cast 共 5 项回归）。
+- `BugReport.kt` 以 Kotlin 1.9.25 编译器 + android-35 单文件编译：**EXIT=0，零错误零警告**。
+
 ## [1.0.3] - 2026-11-21
 
 ### 修复

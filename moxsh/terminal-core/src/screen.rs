@@ -192,8 +192,33 @@ struct AltScreenState {
     cur_fg: u32,
     cur_bg: u32,
     cur_attrs: u16,
+    /// DECSC 保存的 SGR（标准要求的 saved 属性，随备用屏一起存）。
+    saved_fg: u32,
+    saved_bg: u32,
+    saved_attrs: u16,
     scroll_top: usize,
     scroll_bottom: usize,
+}
+
+/// OSC 133 shell 集成标记（prompt/command/output 分段）。
+/// `row` 为绝对行号（history.len() + 可见行号），供 UI 做"点命令跳到输出"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellMark {
+    pub row: usize,
+    pub col: usize,
+    /// 'A'=prompt 开始 'B'=prompt 结束/命令开始 'C'=命令结束/输出开始 'D'=命令完成。
+    pub kind: u8,
+    /// 仅 'D' 有意义：上一条命令退出码。
+    pub exit_code: Option<i32>,
+}
+
+/// OSC 8 超链接区间（绝对行号 + 列范围 + URI）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hyperlink {
+    pub row: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+    pub uri: String,
 }
 
 pub struct Screen {
@@ -206,6 +231,11 @@ pub struct Screen {
     pub cursor_visible: bool,
     saved_x: usize,
     saved_y: usize,
+    /// DECSC/DECRC 保存的 SGR（标准要求同时保存光标位置 + SGR，缺此项会让
+    /// vim 等应用 DECRC 后颜色/粗体错乱）。
+    saved_fg: u32,
+    saved_bg: u32,
+    saved_attrs: u16,
     cur_fg: u32,
     cur_bg: u32,
     pub(crate) cur_attrs: u16,
@@ -216,6 +246,12 @@ pub struct Screen {
     /// 历史回滚（最早在前）。
     pub history: crate::ring::RingBuffer<Line>,
     pub title: String,
+    /// OSC 7 报告的工作目录（`file://` 或路径），供 UI 状态栏显示。
+    pub cwd: String,
+    /// OSC 133 shell 集成标记（按写入顺序）。
+    pub shell_marks: Vec<ShellMark>,
+    /// OSC 8 超链接区间（按写入顺序）。
+    pub hyperlinks: Vec<Hyperlink>,
     /// 自上次绘制以来的脏行集合（绝对行号 = history.len() + 可见行号）。
     pub dirty: std::collections::HashSet<usize>,
     pub(crate) max_history: usize,
@@ -239,6 +275,9 @@ impl Screen {
             cursor_visible: true,
             saved_x: 0,
             saved_y: 0,
+            saved_fg: 0,
+            saved_bg: 0,
+            saved_attrs: 0,
             cur_fg: 0,
             cur_bg: 0,
             cur_attrs: 0,
@@ -248,6 +287,9 @@ impl Screen {
             pending_wrap: false,
             history: crate::ring::RingBuffer::new(max_history),
             title: String::new(),
+            cwd: String::new(),
+            shell_marks: Vec::new(),
+            hyperlinks: Vec::new(),
             dirty: std::collections::HashSet::new(),
             max_history,
             alt_saved: None,
@@ -458,6 +500,9 @@ impl Screen {
             cursor_y: self.cursor_y,
             saved_x: self.saved_x,
             saved_y: self.saved_y,
+            saved_fg: self.saved_fg,
+            saved_bg: self.saved_bg,
+            saved_attrs: self.saved_attrs,
             cur_fg: self.cur_fg,
             cur_bg: self.cur_bg,
             cur_attrs: self.cur_attrs,
@@ -488,6 +533,9 @@ impl Screen {
         self.cursor_y = st.cursor_y.min(self.rows.saturating_sub(1));
         self.saved_x = st.saved_x.min(self.cols.saturating_sub(1));
         self.saved_y = st.saved_y.min(self.rows.saturating_sub(1));
+        self.saved_fg = st.saved_fg;
+        self.saved_bg = st.saved_bg;
+        self.saved_attrs = st.saved_attrs;
         self.cur_fg = st.cur_fg;
         self.cur_bg = st.cur_bg;
         self.cur_attrs = st.cur_attrs;
@@ -507,13 +555,57 @@ impl Screen {
     pub fn save_cursor(&mut self) {
         self.saved_x = self.cursor_x;
         self.saved_y = self.cursor_y;
+        // DECSC 标准要求同时保存 SGR，否则 vim 等应用 DECRC 后颜色/粗体错乱。
+        self.saved_fg = self.cur_fg;
+        self.saved_bg = self.cur_bg;
+        self.saved_attrs = self.cur_attrs;
     }
 
     pub fn restore_cursor(&mut self) {
         // 双保险：恢复时再钳制一次（防外部直接改 saved_* 或历史状态残留）
         self.cursor_x = self.saved_x.min(self.cols.saturating_sub(1));
         self.cursor_y = self.saved_y.min(self.rows.saturating_sub(1));
+        self.cur_fg = self.saved_fg;
+        self.cur_bg = self.saved_bg;
+        self.cur_attrs = self.saved_attrs;
         self.pending_wrap = false;
+    }
+
+    /// 记录一条 OSC 133 shell 集成标记（当前绝对行/列）。
+    pub fn mark_shell(&mut self, kind: u8, exit_code: Option<i32>) {
+        let row = self.history.len() + self.cursor_y;
+        self.shell_marks.push(ShellMark {
+            row,
+            col: self.cursor_x,
+            kind,
+            exit_code,
+        });
+    }
+
+    /// 开始一段 OSC 8 超链接：记下起点；后续 put_char 会延伸区间到当前 URI。
+    pub fn begin_hyperlink(&mut self, uri: String) {
+        let row = self.history.len() + self.cursor_y;
+        self.hyperlinks.push(Hyperlink {
+            row,
+            col_start: self.cursor_x,
+            col_end: self.cursor_x,
+            uri,
+        });
+    }
+
+    /// 结束当前 OSC 8 超链接（把最后一段的 col_end 钉到当前光标）。
+    pub fn end_hyperlink(&mut self) {
+        if let Some(last) = self.hyperlinks.last_mut() {
+            last.col_end = self.cursor_x.max(last.col_start);
+        }
+    }
+
+    /// 取某绝对行上覆盖指定列的超链接 URI（供 UI 命中测试）。
+    pub fn hyperlink_at(&self, abs_row: usize, col: usize) -> Option<&str> {
+        self.hyperlinks
+            .iter()
+            .find(|h| h.row == abs_row && col >= h.col_start && col < h.col_end.max(h.col_start + 1))
+            .map(|h| h.uri.as_str())
     }
 
     pub fn set_scroll_region(&mut self, top: usize, bottom: usize) {
@@ -836,5 +928,19 @@ mod tests {
         assert_eq!(s.cell_at(0, 4).code, 0); // 新增列空白
         assert_eq!((s.cursor_x, s.cursor_y), (4, 0)); // 原光标仍在界内
         assert!(s.dirty.is_empty()); // resize 清脏标记（下一帧全量重绘）
+    }
+
+    /// DECSC/DECRC 必须同时保存/恢复 SGR（文心审计项：vim 切回颜色错乱）。
+    #[test]
+    fn save_restore_cursor_preserves_sgr() {
+        let mut s = Screen::new(10, 3, 8);
+        s.set_sgr(&[1]); // 粗体
+        s.set_sgr(&[38, 2, 255, 0, 0]); // 24 位前景红
+        s.save_cursor();
+        s.set_sgr(&[0]); // 复位
+        s.set_sgr(&[38, 2, 0, 0, 255]); // 前景蓝
+        s.restore_cursor();
+        assert_eq!(s.cur_attrs & ATTR_BOLD, ATTR_BOLD, "恢复后粗体应还原");
+        assert_eq!(s.cur_fg, 0xff0000, "恢复后前景色应还原");
     }
 }

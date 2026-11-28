@@ -10,6 +10,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod arch;
+/// 会话录制 / 回放：asciinema v2 `.cast` 兼容（零依赖手写 JSONL）。
+pub mod cast;
 pub mod compat;
 pub mod crypto;
 pub mod ipc;

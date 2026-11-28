@@ -52,6 +52,8 @@ pub struct Parser {
     /// OSC 52 请求写入剪贴板的 base64 原文（不含 `c;` 选择子）。
     /// 核心库不碰系统剪贴板（无平台权限、也不该有），由上层解码后决定如何处理。
     pub clipboard: Option<String>,
+    /// OSC 8 当前活动超链接 URI（空=无）。`8;params;uri` 开始、`8;;` 结束。
+    active_hyperlink: Option<String>,
 }
 
 impl Default for Parser {
@@ -72,6 +74,7 @@ impl Parser {
             private: false,
             modes: Modes::default(),
             clipboard: None,
+            active_hyperlink: None,
         }
     }
 
@@ -438,12 +441,105 @@ impl Parser {
                         }
                     }
                 }
+                // OSC 7：CWD 通知，格式 `7;file://host/path`（也可裸路径）。
+                // 核心库只记录字符串，UI 状态栏按需显示。
+                "7" => {
+                    if !value.is_empty() {
+                        screen.cwd = value.to_string();
+                    }
+                }
+                // OSC 8：超链接。`8;<params>;<uri>`（params 常为 `id=xxx`）；
+                // `<uri>` 为空表示结束当前链接。Cell 是 FFI 固定布局不能加字段，
+                // 故区间记在 Screen 的 hyperlinks 表，UI 命中测试时查表。
+                "8" => {
+                    // value 形如 `id=xxx;https://...`；取最后一个分号后的 URI。
+                    let uri = value.rsplit_once(';').map(|(_, u)| u).unwrap_or(value);
+                    if uri.is_empty() {
+                        screen.end_hyperlink();
+                        self.active_hyperlink = None;
+                    } else {
+                        // 上一段未显式结束就开了新链接：先钉住上一段，避免区间泄漏。
+                        if self.active_hyperlink.is_some() {
+                            screen.end_hyperlink();
+                        }
+                        screen.begin_hyperlink(uri.to_string());
+                        self.active_hyperlink = Some(uri.to_string());
+                    }
+                }
+                // OSC 133：shell 集成（wezterm/iTerm2/kitty 现代终端必备）。
+                // A=prompt 开始 B=prompt 结束/命令开始 C=命令结束/输出开始
+                // D;exitcode=命令完成。标记落在当前绝对行，供 UI 分段导航。
+                "133" => {
+                    let mut it = value.splitn(2, ';');
+                    let kind = it.next().unwrap_or("");
+                    let arg = it.next();
+                    match kind {
+                        "A" => screen.mark_shell(b'A', None),
+                        "B" => screen.mark_shell(b'B', None),
+                        "C" => screen.mark_shell(b'C', None),
+                        "D" => screen.mark_shell(b'D', arg.and_then(|s| s.parse::<i32>().ok())),
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
         self.osc_buf.clear();
     }
 
+}
+
+/// 鼠标事件（解码自 CSI 鼠标上报序列，供上层输入层转给 UI）。
+///
+/// 2026-11 审计：旧解析器只记录 `Modes.mouse/sgr_mouse` 开关，却从未把
+/// `ESC [ < Cb;Cx;Cy M/m` 字节流解码成事件对象上报——"识别了开关，鼠标
+/// 点击/移动全丢"。这里提供纯函数解码，输入层直接消费即可。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseEvent {
+    /// 0=按下 1=抬起 2=移动/拖动。
+    pub kind: u8,
+    /// 0=左 1=中 2=右。
+    pub button: u8,
+    /// 修饰键位：1=Shift 2=Meta(Alt) 4=Ctrl。
+    pub modifiers: u8,
+    /// 1-based 列/行。
+    pub col: u16,
+    pub row: u16,
+}
+
+/// 解码 SGR 1006 鼠标序列的参数体（`Cb;Cx;Cy` + 终止字节 `M`/`m`）。
+///
+/// `Cb` 位编码：bit0-1 按钮（0左/1中/2右/3释放），bit2=Shift，bit3=Meta，
+/// bit4=Ctrl，bit5=滚动（bit0=上/bit1=下），bit6=拖动。终止 `M`=按下/滚动，
+/// `m`=抬起。返回 None 表示参数不足或非法。
+pub fn decode_sgr_mouse(params: &[u32], final_byte: u8) -> Option<MouseEvent> {
+    if params.len() < 3 {
+        return None;
+    }
+    let cb = params[0];
+    let col = u16::try_from(params[1]).ok()?;
+    let row = u16::try_from(params[2]).ok()?;
+    let released = final_byte == b'm';
+    let modifiers = (((cb >> 2) & 0x01) << 0
+        | ((cb >> 3) & 0x01) << 1
+        | ((cb >> 4) & 0x01) << 2) as u8;
+    let scroll = cb & 0x40 != 0;
+    let raw_btn = (cb & 0x03) as u8;
+    let (kind, button) = if scroll {
+        // 滚动：raw 0=上、1=下，映射为 kind=2（滚轮事件，button 保留方向）。
+        (2u8, raw_btn)
+    } else if released {
+        (1u8, raw_btn.min(2))
+    } else {
+        (0u8, raw_btn.min(2))
+    };
+    Some(MouseEvent {
+        kind,
+        button,
+        modifiers,
+        col,
+        row,
+    })
 }
 
 /// 图形字符集近似映射（DEC Special Graphics → Unicode）。
@@ -470,6 +566,7 @@ impl Parser {
         self.cur_param = 0;
         self.osc_buf.clear();
         self.utf8.clear();
+        self.active_hyperlink = None;
     }
 
     /// 标记屏幕为反显（测试/调试用）。
@@ -754,6 +851,70 @@ mod tests {
         p.feed(&mut s, b"\x1b[1;1H");            // CUP 归位到 (0,0)，让断言坐标确定
         p.feed(&mut s, "中".as_bytes());
         assert_eq!(s.cell_at(0, 0).code, 0x4e2d, "ESC 序列打断后汉字应完整显示");
+    }
+
+    /// OSC 7：CWD 通知被记录（file:// URL）。
+    #[test]
+    fn osc7_cwd_recorded() {
+        let mut s = Screen::new(20, 3, 8);
+        let mut p = Parser::new();
+        p.feed(&mut s, b"\x1b]7;file://localhost/home/user\x07");
+        assert_eq!(s.cwd, "file://localhost/home/user");
+    }
+
+    /// OSC 8：超链接区间 + 命中测试。
+    #[test]
+    fn osc8_hyperlink_span_and_hit_test() {
+        let mut s = Screen::new(40, 3, 8);
+        let mut p = Parser::new();
+        p.feed(&mut s, b"\x1b]8;id=x;https://example.com\x07");
+        p.feed(&mut s, b"click-me");
+        p.feed(&mut s, b"\x1b]8;;\x07");
+        assert_eq!(s.hyperlinks.len(), 1);
+        assert_eq!(s.hyperlinks[0].uri, "https://example.com");
+        // 文本写了 8 列（0..8），命中第 3 列应拿到 URI。
+        assert_eq!(s.hyperlink_at(0, 3), Some("https://example.com"));
+    }
+
+    /// OSC 133：shell 集成四段标记（A/B/C/D）。
+    #[test]
+    fn osc133_shell_marks() {
+        let mut s = Screen::new(40, 3, 8);
+        let mut p = Parser::new();
+        p.feed(&mut s, b"\x1b]133;A\x07");
+        p.feed(&mut s, b"$ ls\r\n");
+        p.feed(&mut s, b"\x1b]133;B\x07");
+        p.feed(&mut s, b"\x1b]133;C\x07");
+        p.feed(&mut s, b"file1\r\n");
+        p.feed(&mut s, b"\x1b]133;D;0\x07");
+        assert_eq!(s.shell_marks.len(), 4);
+        assert_eq!(s.shell_marks[0].kind, b'A');
+        assert_eq!(s.shell_marks[1].kind, b'B');
+        assert_eq!(s.shell_marks[2].kind, b'C');
+        assert_eq!(s.shell_marks[3].kind, b'D');
+        assert_eq!(s.shell_marks[3].exit_code, Some(0));
+    }
+
+    /// SGR 1006 鼠标解码：按下/抬起/拖动/滚动。
+    #[test]
+    fn sgr_mouse_decode() {
+        // 左键按下 (0;10;20M)：button=0 kind=0 col=10 row=20
+        let e = decode_sgr_mouse(&[0, 10, 20], b'M').unwrap();
+        assert_eq!(e.kind, 0);
+        assert_eq!(e.button, 0);
+        assert_eq!((e.col, e.row), (10, 20));
+        // 右键抬起 (2;5;6m)：button=2 kind=1
+        let e = decode_sgr_mouse(&[2, 5, 6], b'm').unwrap();
+        assert_eq!(e.kind, 1);
+        assert_eq!(e.button, 2);
+        // Ctrl+Shift 修饰：cb = 1(button) + 4(shift) + 16(ctrl) = 21
+        let e = decode_sgr_mouse(&[21, 3, 4], b'M').unwrap();
+        assert_eq!(e.modifiers, 0b101); // shift=1, ctrl=4
+        // 向上滚动 cb=64
+        let e = decode_sgr_mouse(&[64, 1, 1], b'M').unwrap();
+        assert_eq!(e.kind, 2);
+        // 参数不足 → None
+        assert!(decode_sgr_mouse(&[0, 1], b'M').is_none());
     }
 
 }
