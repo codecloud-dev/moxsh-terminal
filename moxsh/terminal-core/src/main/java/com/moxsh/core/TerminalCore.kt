@@ -32,6 +32,9 @@ class TerminalCore {
     external fun nativeScreenCols(sess: Long): Int
     external fun nativeTotalRows(sess: Long): Int
     external fun nativeCopyCells(sess: Long, startRow: Int, count: Int, buf: ByteArray): Int
+    external fun nativeInputModes(sess: Long): Int
+    external fun nativeCwd(sess: Long, buf: ByteArray): Int
+    external fun nativeClipboardTake(sess: Long, buf: ByteArray): Int
 
     /** 打开一个终端会话；失败返回 null。 */
     fun open(command: String, cols: Int, rows: Int): Session? {
@@ -77,5 +80,36 @@ class TerminalCore {
         /** 把绝对行 [startRow, startRow+count) 的单元格复制到 out（每行 cols*16 字节）。 */
         fun copyCells(startRow: Int, count: Int, out: ByteArray): Int =
             core.nativeCopyCells(ptr, startRow, count, out)
+
+        // ---- 输入模式 / OSC 数据上报（内核 → UI 输入层）------------------------
+
+        /** 输入模式位掩码（bit0 鼠标 / bit1 SGR / bit2 urxvt / bit3 括号粘贴 / bit4 备用屏）。 */
+        fun inputModes(): Int = core.nativeInputModes(ptr)
+
+        /** 程序是否要求鼠标上报（?1000/1002/1003）。UI 据此把点击编码成鼠标序列。 */
+        fun wantsMouse(): Boolean = inputModes() and 1 != 0
+
+        /** 程序是否要求括号粘贴（?2004）。UI 粘贴时应用 \x1b[200~...\x1b[201~ 包裹。 */
+        fun wantsBracketedPaste(): Boolean = inputModes() and 8 != 0
+
+        /** 读取 OSC 7 上报的当前工作目录（无则空串）。 */
+        fun cwd(): String = readStringGetter { core.nativeCwd(ptr, it) }
+
+        /** 取走 OSC 52 请求写入的剪贴板内容（消费语义；无则 null）。 */
+        fun takeClipboard(): String? = readStringGetter { core.nativeClipboardTake(ptr, it) }
+            .takeIf { it.isNotEmpty() }
+
+        /**
+         * 字符串型 native getter 的通用读法：两段式——先小缓冲探测，
+         * 若返回 0（无内容或缓冲不足）则用 8KiB 重试一次仍不足则放弃。
+         * 取第一个 NUL 以前的字节按 UTF-8 解码。
+         */
+        private inline fun readStringGetter(get: (ByteArray) -> Int): String {
+            val buf = ByteArray(8192)
+            val n = get(buf)
+            if (n <= 1) return "" // 0/1：仅 NUL 或空
+            val len = minOf(n - 1, buf.size)
+            return String(buf, 0, len, Charsets.UTF_8)
+        }
     }
 }

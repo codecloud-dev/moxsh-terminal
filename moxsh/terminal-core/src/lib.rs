@@ -404,6 +404,65 @@ unsafe extern "C" fn moxsh_copy_cells_impl(
 }
 }
 
+// ============ 输入状态 / OSC 数据 C-ABI（full1:747/750：内核→UI 上报） ============
+//
+// 这些 getter 把 parser/screen 已解析但一直闷在内核里的状态暴露给 UI 输入层：
+// 鼠标模式、OSC 7 CWD、OSC 52 剪贴板。全部经 ffi_guard，空会话返回安全兜底值。
+
+/// 读取会话当前输入模式位掩码（bit0 鼠标 / bit1 SGR / bit2 urxvt / bit3 括号粘贴 / bit4 备用屏）。
+/// 空会话返回 -1。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_input_modes(sess: *mut TerminalSession) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null() {
+            return -1;
+        }
+        (*sess).input_modes()
+    })
+}
+
+/// 读取 OSC 7 上报的当前工作目录到 `out`（UTF-8 + NUL）。
+/// 返回所需字节数（含 NUL）；0 = 缓冲不足或空会话（Kotlin 侧扩容重试）。
+///
+/// # Safety
+/// `out` 指向至少 `cap` 字节可写内存，或为 null（仅探测长度）。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_cwd(
+    sess: *mut TerminalSession,
+    out: *mut c_char,
+    cap: usize,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null() {
+            return 0;
+        }
+        let cwd = (*sess).cwd();
+        write_cstr_buf(out, cap, cwd)
+    })
+}
+
+/// 取走 OSC 52 请求写入的剪贴板内容（消费语义：取后清空）。
+/// 返回所需字节数（含 NUL）；0 = 无内容 / 缓冲不足 / 空会话。
+///
+/// # Safety
+/// `out` 指向至少 `cap` 字节可写内存，或为 null（仅探测长度）。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_clipboard_take(
+    sess: *mut TerminalSession,
+    out: *mut c_char,
+    cap: usize,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null() {
+            return 0;
+        }
+        match (*sess).take_clipboard() {
+            Some(s) => write_cstr_buf(out, cap, &s),
+            None => 0,
+        }
+    })
+}
+
 // ============ M4：.mox 包 C-ABI（D15，见 moxpkg.rs 模块头规范） ============
 //
 // 错误码（moxpkg::MoxError::to_code）：

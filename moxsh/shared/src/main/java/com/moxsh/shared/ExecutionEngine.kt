@@ -167,6 +167,30 @@ object ExecutionEngine {
     /** 当前行数。 */
     fun rows(id: Long): Int = sessions[id]?.rows ?: 0
 
+    /** 程序是否要求鼠标上报（?1000/1002/1003）。UI 据此编码鼠标事件。 */
+    fun wantsMouse(id: Long): Boolean = sessions[id]?.wantsMouse() ?: false
+
+    /** 程序是否要求括号粘贴（?2004）。UI 粘贴时据此决定是否包裹 VT 序列。 */
+    fun wantsBracketedPaste(id: Long): Boolean = sessions[id]?.wantsBracketedPaste() ?: false
+
+    /** OSC 7 上报的当前工作目录（无则空串）。 */
+    fun cwd(id: Long): String = sessions[id]?.cwd() ?: ""
+
+    /** 取走 OSC 52 请求写入的剪贴板内容（消费语义；无则 null）。 */
+    fun takeClipboard(id: Long): String? = sessions[id]?.takeClipboard()
+
+    /**
+     * 粘贴文本到会话：若程序开启括号粘贴(?2004)，用 `ESC[200~ ... ESC[201~` 包裹，
+     * 避免 vim/less 等把粘贴内容误判为逐字符快捷键（文心 full1:747 括号粘贴缺口）。
+     */
+    fun paste(id: Long, text: String) {
+        if (text.isEmpty()) return
+        val payload = if (sessions[id]?.wantsBracketedPaste() == true) {
+            "\u001b[200~" + text + "\u001b[201~"
+        } else text
+        write(id, payload.toByteArray(Charsets.UTF_8))
+    }
+
     /**
      * 复制绝对行 [startRow, startRow+count) 的单元格到 [out]。
      * 每行写入 cols * [TerminalCore.CELL_SIZE] 字节。

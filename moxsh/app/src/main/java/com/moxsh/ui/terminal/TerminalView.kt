@@ -129,6 +129,30 @@ internal fun sendToSession(sessionId: Long, s: String) {
     ExecutionEngine.write(sessionId, s.toByteArray(Charsets.UTF_8))
 }
 
+// 鼠标修饰键 SGR 编码位（xterm）：Shift=1 Meta(Alt)=2 Ctrl=4，再加 8 表示拖动。
+private const val MOUSE_MOD_SHIFT = 1
+private const val MOUSE_MOD_ALT = 2
+private const val MOUSE_MOD_CTRL = 4
+
+/**
+ * SGR 1006 鼠标事件编码（纯函数，可单测）：`ESC [ < Cb ; Cx ; Cy M/m`。
+ *
+ * @param button 0=左键 1=中键 2=右键。
+ * @param col 1 基列号（xterm 约定）；@param row 1 基行号。
+ * @param press true=按下(M) / false=释放(m)。
+ * @param shift/alt/ctrl 修饰键。
+ */
+internal fun sgrMouse(button: Int, col: Int, row: Int, press: Boolean,
+                      shift: Boolean = false, alt: Boolean = false, ctrl: Boolean = false): String {
+    var cb = button
+    if (shift) cb += MOUSE_MOD_SHIFT
+    if (alt) cb += MOUSE_MOD_ALT
+    if (ctrl) cb += MOUSE_MOD_CTRL
+    val c = col.coerceAtLeast(1)
+    val r = row.coerceAtLeast(1)
+    return "\u001b[<$cb;${c};${r}${if (press) 'M' else 'm'}"
+}
+
 /**
  * 终端渲染屏（app 侧真实终端）。
  *
@@ -226,6 +250,9 @@ fun TerminalScreen(
 
     // 手势闭包里读到的最新字号（pointerInput 闭包随 fontSizeSp 变化用最新值）
     val currentFontSize by rememberUpdatedState(fontSizeSp)
+    // 修饰键闭包读最新态（mouse 编码需带 Ctrl/Alt 位）
+    val currentCtrl by rememberUpdatedState(ctrlActive)
+    val currentAlt by rememberUpdatedState(altActive)
 
     // 内容层：终端正文必须 100% 清晰可读——用完全不透明的 ClearContentSurface，
     // 禁止玻璃、禁止顶部高光/移动光泽盖住文字（WWDC25：玻璃只进导航/悬浮层）。
@@ -247,11 +274,27 @@ fun TerminalScreen(
                         }
                     }
                 }
-                // 点按：抓焦点并拉起软键盘
-                .pointerInput(sessionId) {
-                    detectTapGestures {
-                        focusRequester.requestFocus()
-                        keyboard?.show()
+                // 点按：程序开启鼠标上报(?1000)时按 SGR 1006 编码点击发回 PTY；
+                //       否则抓焦点并拉起软键盘（普通终端文本输入）。
+                .pointerInput(sessionId, cellW, cellH) {
+                    detectTapGestures { off ->
+                        if (sessionId > 0L && ExecutionEngine.wantsMouse(sessionId) && cellW > 0f && cellH > 0f) {
+                            // 视口像素 → 1 基行列（与渲染映射一致：可见区第一行=1）
+                            val col = (off.x / cellW).toInt() + 1
+                            val row = (off.y / cellH).toInt() + 1
+                            val seq = sgrMouse(
+                                button = 0, col = col, row = row, press = true,
+                                alt = currentAlt, ctrl = currentCtrl,
+                            ) + sgrMouse(
+                                button = 0, col = col, row = row, press = false,
+                                alt = currentAlt, ctrl = currentCtrl,
+                            )
+                            sendToSession(sessionId, seq)
+                            // 鼠标模式多半是 vim/htop 等全屏程序，不弹软键盘。
+                        } else {
+                            focusRequester.requestFocus()
+                            keyboard?.show()
+                        }
                     }
                 }
                 // 物理键盘：终端语义拦截（方向键/退格/回车/Tab/ESC 转 VT 序列）

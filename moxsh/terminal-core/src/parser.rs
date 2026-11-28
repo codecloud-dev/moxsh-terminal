@@ -520,7 +520,7 @@ pub fn decode_sgr_mouse(params: &[u32], final_byte: u8) -> Option<MouseEvent> {
     let col = u16::try_from(params[1]).ok()?;
     let row = u16::try_from(params[2]).ok()?;
     let released = final_byte == b'm';
-    let modifiers = (((cb >> 2) & 0x01) << 0
+    let modifiers = (((cb >> 2) & 0x01)
         | ((cb >> 3) & 0x01) << 1
         | ((cb >> 4) & 0x01) << 2) as u8;
     let scroll = cb & 0x40 != 0;

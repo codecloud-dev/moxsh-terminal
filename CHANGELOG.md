@@ -21,6 +21,10 @@
 - **一键诊断反馈包**：新增 `BugReport.kt`，本地生成可粘贴的 issue 文本（应用版本 / 架构 / Android 版本 / 最后 200 行输出 / 相关配置 / 仓库入口），默认对 token / 邮箱 / 中国大陆手机号脱敏，全程不联网、不上传，隐私可控。
 - **离线知识包（APK 内置 RAG 语料）**：新增 `OfflineKnowledge.kt`（plugin-ai），把 tldr 命令速查 / 常见报错解码 / MoX 用法共 12 条内嵌为零依赖语料，提供 `search(query, limit, category)` 打分检索与 `asRetrievalContext()`；`SkillRegistry.augmentWithOfflineKnowledge()` 按用户本轮输入检索并附到 system prompt——**无网也能答、同一份语料省 AI token**。命中才追加、无命中零开销。
 - **AI 请求级取消（AbortSignal）**：`OpenAiCompatTransport` 新增 `isCancelled` 探针，`AgentExecutor.cancel()` + 输入栏「■ 停止」按钮可随时中断 SSE 流、退避等待与工具循环；`isGenerating` 供 UI 态。默认参数不变，旧调用零回归。
+- **内核状态上报 UI（OSC / 鼠标，full1:747/750）**：新增 3 组 C-ABI（`moxsh_input_modes` / `moxsh_cwd` / `moxsh_clipboard_take`）经 JNI 桥接 → `TerminalCore` → `ExecutionEngine` 逐层暴露。
+  - **鼠标事件真正可用**：`TerminalView` 在程序开启 `?1000` 时把点按按 SGR 1006 编码（`ESC[<Cb;Cx;Cy M/m`，含 Ctrl/Alt/Shift 修饰位）发回 PTY，关闭时维持抓焦点拉键盘——解「识别了鼠标开关但事件全丢」。
+  - **括号粘贴**：`ExecutionEngine.paste()` 在 `?2004` 开启时自动用 `ESC[200~…ESC[201~` 包裹，避免 vim 把粘贴误判为快捷键。
+  - **OSC 7 CWD / OSC 52 剪贴板**：内核解析结果可被 UI 读取（剪贴板取后清空，消费语义）。
 
 ### 修复
 
@@ -29,12 +33,13 @@
 
 ### 验证
 
-- `cargo test --lib`：**84 passed / 0 failed**（升级前 79，新增 OSC 鼠标 / DECSC SGR / cast 共 5 项回归）。
+- `cargo test --lib`：**86 passed / 0 failed**（升级前 79，新增 OSC 鼠标 / DECSC SGR / cast / 输入模式位掩码 / OSC7-CWD+OSC52 剪贴板共 7 项回归）；`cargo clippy --lib -- -D warnings` **EXIT=0**（顺手修掉 `decode_sgr_mouse` 里 `<< 0` 的 identity_op 警告，否则 CI rust-check 会挂）。
 - `BugReport.kt` 以 Kotlin 1.9.25 编译器 + android-35 单文件编译：**EXIT=0，零错误零警告**。
 - `OfflineKnowledge.kt`：**EXIT=0**，16 项检索 / RAG 运行时断言全过；`SkillSystem.augmentWithOfflineKnowledge` 5 项断言全过。
 - `AiClient.kt` 改造后真编译 **EXIT=0**，`AgentTools.kt`（含 shared 桩）真编译 **EXIT=0**，取消 / 退避 4 项运行时断言全过。
 - CI 6 项 Kotlin 静态自检（词法 / Compose 配对 / SDK 边界 / 工具链 / 清单权限 / 密钥扫描）：**全部 EXIT=0**。
 - 完整 Android 构建 `gradle --no-daemon compileDebugKotlin --offline`：**BUILD SUCCESSFUL（EXIT=0，183 tasks）**，全部 Kotlin 改动真机编译链通过。
+- JNI 桥接 `bridge.cpp` 以 g++ `-fsyntax-only` 验证新增 3 个 C-ABI 转发：**EXIT=0**。
 
 ## [1.0.3] - 2026-11-21
 

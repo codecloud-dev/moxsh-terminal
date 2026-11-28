@@ -97,6 +97,30 @@ impl TerminalSession {
         &self.screen.title
     }
 
+    /// 输入模式位掩码（供 UI 输入层消费）：
+    /// bit0 = ?1000 鼠标上报，bit1 = ?1006 SGR 鼠标，bit2 = ?1015 urxvt 鼠标，
+    /// bit3 = ?2004 括号粘贴，bit4 = ?1049/47/1047 备用屏。
+    /// 解文心 full1:747「鼠标开关解析了但未上报 UI」的内核侧半程。
+    pub fn input_modes(&self) -> i32 {
+        let m = &self.parser.modes;
+        (if m.mouse { 1 } else { 0 })
+            | (if m.sgr_mouse { 2 } else { 0 })
+            | (if m.urxvt_mouse { 4 } else { 0 })
+            | (if m.bracketed_paste { 8 } else { 0 })
+            | (if m.alt_screen { 16 } else { 0 })
+    }
+
+    /// OSC 7 上报的当前工作目录（无则空串）。
+    pub fn cwd(&self) -> &str {
+        &self.screen.cwd
+    }
+
+    /// 取走 OSC 52 请求写入的剪贴板内容（消费语义：取后清空，避免重复写）。
+    /// 核心库不碰系统剪贴板，由上层 Android 侧决定如何处理。
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.parser.clipboard.take()
+    }
+
     /// 非阻塞轮询子进程退出状态（WNOHANG 收割，绝不挂起调用方）。
     ///
     /// 返回 `Some(code)` = 已退出：正常退出为退出码，信号退出为 `128+sig`
@@ -186,5 +210,32 @@ mod tests {
             }
         }
         panic!("5s 内未观察到干净 EOF");
+    }
+
+    /// 直接喂转义序列到 parser（不经 PTY），验证输入模式位掩码上报 UI。
+    #[test]
+    fn input_modes_reflect_decset() {
+        let mut s = TerminalSession::spawn("/usr/bin/true", 80, 24).expect("spawn true");
+        assert_eq!(s.input_modes(), 0);
+        // ?1000 鼠标 + ?1006 SGR + ?2004 括号粘贴
+        s.parser.feed(&mut s.screen, b"\x1b[?1000h\x1b[?1006h\x1b[?2004h");
+        assert_eq!(s.input_modes(), 1 | 2 | 8);
+        // ?1000 关闭后 mouse 位清零，SGR/括号粘贴保持
+        s.parser.feed(&mut s.screen, b"\x1b[?1000l");
+        assert_eq!(s.input_modes(), 2 | 8);
+    }
+
+    /// OSC 7 CWD 上报 + OSC 52 剪贴板消费语义。
+    #[test]
+    fn osc7_cwd_and_osc52_clipboard_take() {
+        let mut s = TerminalSession::spawn("/usr/bin/true", 80, 24).expect("spawn true");
+        // OSC 7: ESC ] 7 ; file://host/path BEL
+        s.parser.feed(&mut s.screen, b"\x1b]7;file://localhost/home/user\x07");
+        assert!(s.cwd().contains("/home/user"));
+        // OSC 52: ESC ] 52 ; c ; base64 BEL
+        s.parser.feed(&mut s.screen, b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(s.take_clipboard().as_deref(), Some("aGVsbG8="));
+        // 消费语义：第二次为 None
+        assert_eq!(s.take_clipboard(), None);
     }
 }

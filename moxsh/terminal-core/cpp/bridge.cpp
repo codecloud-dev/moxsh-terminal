@@ -15,6 +15,9 @@ extern "C" {
     int   moxsh_screen_cols(void* sess);
     int   moxsh_total_rows(void* sess);
     int   moxsh_copy_cells(void* sess, int start_row, int count, uint8_t* buf, size_t buflen);
+    int   moxsh_input_modes(void* sess);
+    int   moxsh_cwd(void* sess, char* out, size_t cap);
+    int   moxsh_clipboard_take(void* sess, char* out, size_t cap);
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -90,4 +93,32 @@ Java_com_moxsh_core_TerminalCore_nativeCopyCells(JNIEnv* env, jobject,
                              static_cast<size_t>(len));
     env->ReleaseByteArrayElements(buf, p, 0); // 提交写入的数据
     return n;
+}
+
+// 输入模式位掩码（bit0 鼠标 / bit1 SGR / bit2 urxvt / bit3 括号粘贴 / bit4 备用屏）。
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeInputModes(JNIEnv*, jobject, jlong sess) {
+    return moxsh_input_modes(reinterpret_cast<void*>(sess));
+}
+
+// 字符串类 getter 共用：写入 UTF-8 + NUL 到 jbyteArray，返回所需字节数（含 NUL）。
+static jint write_string_getter(JNIEnv* env, jbyteArray buf,
+                                int (*getter)(void*, char*, size_t), void* sess) {
+    jsize cap = env->GetArrayLength(buf);
+    jbyte* p = env->GetByteArrayElements(buf, nullptr);
+    int n = getter(sess, reinterpret_cast<char*>(p), static_cast<size_t>(cap));
+    env->ReleaseByteArrayElements(buf, p, 0);
+    return n;
+}
+
+// OSC 7 CWD。
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeCwd(JNIEnv* env, jobject, jlong sess, jbyteArray buf) {
+    return write_string_getter(env, buf, moxsh_cwd, reinterpret_cast<void*>(sess));
+}
+
+// OSC 52 剪贴板（取后清空）。
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeClipboardTake(JNIEnv* env, jobject, jlong sess, jbyteArray buf) {
+    return write_string_getter(env, buf, moxsh_clipboard_take, reinterpret_cast<void*>(sess));
 }
