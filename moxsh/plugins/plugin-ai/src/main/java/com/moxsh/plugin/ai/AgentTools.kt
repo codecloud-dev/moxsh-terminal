@@ -443,6 +443,24 @@ class AgentExecutor(
     val history = mutableListOf<ChatMessage>()
 
     /**
+     * 本轮「停止生成」标志（AbortSignal 语义）。UI 点停止时 [cancel] 置位，
+     * transport 的 SSE 读循环 / 退避等待 / 工具循环都会检测并中断。
+     * volatile 保证 UI 线程写、IO 线程读的可见性；每次 [send] 开头重置。
+     */
+    @Volatile
+    private var cancelled: Boolean = false
+
+    /** 是否正在生成（供 UI 显示/隐藏「停止」按钮）。 */
+    @Volatile
+    var isGenerating: Boolean = false
+        private set
+
+    /** 请求停止当前生成；不销毁会话，下一轮 [send] 自动复位。 */
+    fun cancel() {
+        cancelled = true
+    }
+
+    /**
      * 处理一条用户消息，跑完整工具循环直到拿到最终文本。
      *
      * @param userText 用户输入。
@@ -451,6 +469,18 @@ class AgentExecutor(
      * @return 最终回答 + 工具事件轨迹。
      */
     suspend fun send(userText: String, enabledSkills: List<Skill> = emptyList()): AgentTurnResult {
+        // 每轮重置停止标志并标记生成中（UI 据此显示「停止」按钮）。
+        cancelled = false
+        isGenerating = true
+        try {
+            return sendInternal(userText, enabledSkills)
+        } finally {
+            isGenerating = false
+        }
+    }
+
+    /** send 的实际主体，独立出来让 try/finally 统一复位 isGenerating（含所有 early return）。 */
+    private suspend fun sendInternal(userText: String, enabledSkills: List<Skill>): AgentTurnResult {
         val cfg = configProvider()
         if (!cfg.isUsable) {
             return AgentTurnResult(
@@ -460,23 +490,27 @@ class AgentExecutor(
             )
         }
 
-        // 每轮注入 system：身份 + 启用技能的提示词段。
+        // 每轮注入 system：身份 + 启用技能的提示词段 + 本地离线知识检索（无网也可答，省 token）。
+        val basePrompt = SYSTEM_BASE + "\n\n" + SkillRegistry.promptsFor(enabledSkills)
         val systemMsg = ChatMessage(
             role = "system",
-            content = (SYSTEM_BASE + "\n\n" + SkillRegistry.promptsFor(enabledSkills)).trim(),
+            content = SkillRegistry.augmentWithOfflineKnowledge(basePrompt, userText),
         )
 
         history += ChatMessage(role = "user", content = userText)
         onHistoryChanged()
 
-        val transport = OpenAiCompatTransport(cfg, onDelta = onDelta)
+        // 传取消探针：UI 点「停止」→ cancelled=true → SSE 读循环/退避/工具循环中断。
+        val transport = OpenAiCompatTransport(cfg, onDelta = onDelta, isCancelled = { cancelled })
         val toolSpecs = AgentToolRegistry.toSpecs()
         val events = mutableListOf<ToolEvent>()
 
         repeat(MAX_TOOL_ROUNDS) {
+            if (cancelled) return stoppedResult(events)
             val resp = try {
                 transport.chat(listOf(systemMsg) + history.toList(), toolSpecs)
             } catch (e: AiException) {
+                if (cancelled) return stoppedResult(events)
                 val fallback = e.userMessage
                 history += ChatMessage(role = "assistant", content = fallback)
                 onHistoryChanged()
@@ -492,6 +526,7 @@ class AgentExecutor(
             // 模型要调工具：先记 assistant(tool_calls)（协议要求原样回传），再逐个执行。
             history += ChatMessage(role = "assistant", content = resp.content, toolCalls = resp.toolCalls)
             for (call in resp.toolCalls) {
+                if (cancelled) return stoppedResult(events)
                 val tool = AgentToolRegistry.byName(call.name)
                 val event = if (tool == null) {
                     ToolEvent(call.id, call.name, call.name, ToolCallStatus.FAILED, "未知工具：${call.name}")
@@ -510,6 +545,14 @@ class AgentExecutor(
         history += ChatMessage(role = "assistant", content = tail)
         onHistoryChanged()
         return AgentTurnResult(tail, events)
+    }
+
+    /** 用户主动停止：记一条简短提示，保留已产生的工具事件轨迹。 */
+    private fun stoppedResult(events: MutableList<ToolEvent>): AgentTurnResult {
+        val tip = "（已按你的要求停止生成。）"
+        history += ChatMessage(role = "assistant", content = tip)
+        onHistoryChanged()
+        return AgentTurnResult(tip, events)
     }
 
     /** 执行单个工具（HIGH 危险等级先过玻璃确认卡），产出事件。 */

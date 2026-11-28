@@ -19,15 +19,22 @@
 - **SGR 1006 鼠标事件解码**：新增 `MouseEvent` 与 `decode_sgr_mouse()`，把 `ESC [ < Cb;Cx;Cy M/m` 解码为按键 / 坐标 / 修饰键事件（内核侧已就位，App 输入层接线续做）。
 - **asciinema v2 `.cast` 录制 / 回放**：新增零依赖 `cast.rs`——`CastWriter`（输出 / 输入 / resize 事件按时间窗记录）与 `Cast`（解析、`events_until(t)`、`duration()`），为「bug 现场录一段」与教学回放打底。
 - **一键诊断反馈包**：新增 `BugReport.kt`，本地生成可粘贴的 issue 文本（应用版本 / 架构 / Android 版本 / 最后 200 行输出 / 相关配置 / 仓库入口），默认对 token / 邮箱 / 中国大陆手机号脱敏，全程不联网、不上传，隐私可控。
+- **离线知识包（APK 内置 RAG 语料）**：新增 `OfflineKnowledge.kt`（plugin-ai），把 tldr 命令速查 / 常见报错解码 / MoX 用法共 12 条内嵌为零依赖语料，提供 `search(query, limit, category)` 打分检索与 `asRetrievalContext()`；`SkillRegistry.augmentWithOfflineKnowledge()` 按用户本轮输入检索并附到 system prompt——**无网也能答、同一份语料省 AI token**。命中才追加、无命中零开销。
+- **AI 请求级取消（AbortSignal）**：`OpenAiCompatTransport` 新增 `isCancelled` 探针，`AgentExecutor.cancel()` + 输入栏「■ 停止」按钮可随时中断 SSE 流、退避等待与工具循环；`isGenerating` 供 UI 态。默认参数不变，旧调用零回归。
 
 ### 修复
 
 - **DECSC/DECRC 光标保存恢复丢失 SGR**：`save_cursor` / `restore_cursor` 原先只存位置，vim 等应用切回备用屏后颜色 / 粗体错乱。现同时保存 / 恢复前景色、背景色与属性位（回归 `save_restore_cursor_preserves_sgr`）。
+- **AI 无退避重试 / 无 device_idle 超时澄清**：`OpenAiCompatTransport` 新增 `maxRetries`（默认 0 保持旧行为），仅对 429 / 5xx / 网络类做指数退避 + ±20% 抖动（可取消的 `delay`），认证 / 协议错误不重试；`readTimeoutMs` 注释明确即 device_idle（相邻 chunk 间隔）语义。
 
 ### 验证
 
 - `cargo test --lib`：**84 passed / 0 failed**（升级前 79，新增 OSC 鼠标 / DECSC SGR / cast 共 5 项回归）。
 - `BugReport.kt` 以 Kotlin 1.9.25 编译器 + android-35 单文件编译：**EXIT=0，零错误零警告**。
+- `OfflineKnowledge.kt`：**EXIT=0**，16 项检索 / RAG 运行时断言全过；`SkillSystem.augmentWithOfflineKnowledge` 5 项断言全过。
+- `AiClient.kt` 改造后真编译 **EXIT=0**，`AgentTools.kt`（含 shared 桩）真编译 **EXIT=0**，取消 / 退避 4 项运行时断言全过。
+- CI 6 项 Kotlin 静态自检（词法 / Compose 配对 / SDK 边界 / 工具链 / 清单权限 / 密钥扫描）：**全部 EXIT=0**。
+- 完整 Android 构建 `gradle --no-daemon compileDebugKotlin --offline`：**BUILD SUCCESSFUL（EXIT=0，183 tasks）**，全部 Kotlin 改动真机编译链通过。
 
 ## [1.0.3] - 2026-11-21
 

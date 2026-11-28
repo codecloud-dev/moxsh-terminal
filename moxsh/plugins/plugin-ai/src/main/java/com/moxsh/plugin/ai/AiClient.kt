@@ -16,6 +16,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /**
@@ -209,58 +210,103 @@ interface AiTransport {
  * @param config 模型配置。
  * @param onDelta 流式文本增量回调（UI 打字机光标用）；可为 null（如后台重试场景）。
  * @param connectTimeoutMs 连接超时。
- * @param readTimeoutMs 读超时（流式响应相邻 chunk 间的最大间隔，模型卡住即断）。
+ * @param readTimeoutMs 读超时（流式响应相邻 chunk 间的最大间隔，即 device_idle 超时；
+ *                      模型卡住超过此值即断，防止无限挂起）。
+ * @param maxRetries 同一 endpoint 失败的最大重试次数（0=不重试，保持旧行为）。
+ *                   仅对可恢复错误（429 / 5xx / 网络）退避重试；认证 / 协议错误不重试。
+ * @param retryBaseMs 退避基数，第 n 次重试延迟 = retryBaseMs * 2^n（指数退避，带抖动）。
+ * @param isCancelled 请求级取消探针（AbortSignal 语义）：返回 true 时立即中断请求与重试。
+ *                    UI 层可绑定「停止生成」按钮；默认 null（不取消）。
  */
 class OpenAiCompatTransport(
     private val config: AiConfig,
     private val onDelta: ((String) -> Unit)? = null,
     private val connectTimeoutMs: Int = 10_000,
     private val readTimeoutMs: Int = 120_000,
+    private val maxRetries: Int = 0,
+    private val retryBaseMs: Long = 500L,
+    private val isCancelled: (() -> Boolean)? = null,
 ) : AiTransport {
 
+    /**
+     * 发起一轮对话（带可选指数退避重试 + 取消传播）。
+     *
+     * 重试策略：仅 [AiException.Kind.RATE_LIMIT] / [Kind.SERVER] / [Kind.NETWORK] 可重试；
+     * 每次重试前用可取消的 [delay] 等待 `base * 2^attempt` 并叠加 ±20% 抖动（防惊群）。
+     * 取消探针在每次尝试前后与退避等待中均被检查。
+     */
     override suspend fun chat(messages: List<ChatMessage>, tools: List<ToolSpec>): AiResponse =
         withContext(Dispatchers.IO) {
-            val url = config.effectiveBaseUrl.trimEnd('/') + "/chat/completions"
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = this@OpenAiCompatTransport.connectTimeoutMs
-                    readTimeout = this@OpenAiCompatTransport.readTimeoutMs
-                    setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("Accept", "text/event-stream")
-                    // 智谱等要求显式 UA；统一带上便于服务商识别兼容客户端。
-                    setRequestProperty("User-Agent", "moxsh-ai/1.0")
-                    // 部分服务商兼容 Bearer 头；未配置 Key 的 Local 端侧则不带。
-                    if (config.apiKey.isNotBlank()) {
-                        setRequestProperty("Authorization", "Bearer ${config.apiKey}")
+            var lastError: AiException? = null
+            repeat(maxRetries + 1) { attempt ->
+                if (isCancelled?.invoke() == true) throw cancelled()
+                try {
+                    return@withContext chatOnce(messages, tools)
+                } catch (e: AiException) {
+                    lastError = e
+                    val retryable = e.kind in setOf(
+                        AiException.Kind.RATE_LIMIT,
+                        AiException.Kind.SERVER,
+                        AiException.Kind.NETWORK,
+                    )
+                    if (!retryable || attempt >= maxRetries || isCancelled?.invoke() == true) throw e
+                    // 指数退避 + ±20% 抖动；delay 可被协程取消（停止生成立即生效）。
+                    val jitter = (retryBaseMs * 0.2).toLong().let {
+                        if (it > 0) (Math.random() * (it * 2) - it).toLong() else 0L
                     }
-                    doOutput = true
+                    delay((retryBaseMs shl attempt) + jitter)
                 }
-
-                conn.outputStream.use { out ->
-                    out.write(buildRequestBody(messages, tools).toByteArray(Charsets.UTF_8))
-                    out.flush()
-                }
-
-                val code = conn.responseCode
-                if (code != 200) {
-                    val errBody = runCatching {
-                        conn.errorStream?.bufferedReader()?.readText()
-                    }.getOrNull().orEmpty().take(500)
-                    throw classifyHttpError(code, errBody)
-                }
-
-                parseSseStream(conn)
-            } catch (e: AiException) {
-                throw e
-            } catch (e: java.io.IOException) {
-                // DNS 失败 / 连接拒绝 / 超时等统一归网络类。
-                throw AiException(AiException.Kind.NETWORK, e.message ?: "连接失败", e)
-            } finally {
-                conn?.disconnect()
             }
+            throw lastError ?: cancelled()
         }
+
+    /** 取消异常：复用 NETWORK 分类但文案明确是用户主动停止。 */
+    private fun cancelled() = AiException(AiException.Kind.NETWORK, "已取消")
+
+    /** 单次请求（无重试）：保留原有连接 / SSE 解析逻辑，读循环增加取消探针。 */
+    private fun chatOnce(messages: List<ChatMessage>, tools: List<ToolSpec>): AiResponse {
+        val url = config.effectiveBaseUrl.trimEnd('/') + "/chat/completions"
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = this@OpenAiCompatTransport.connectTimeoutMs
+                readTimeout = this@OpenAiCompatTransport.readTimeoutMs
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "text/event-stream")
+                // 智谱等要求显式 UA；统一带上便于服务商识别兼容客户端。
+                setRequestProperty("User-Agent", "moxsh-ai/1.0")
+                // 部分服务商兼容 Bearer 头；未配置 Key 的 Local 端侧则不带。
+                if (config.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${config.apiKey}")
+                }
+                doOutput = true
+            }
+
+            conn.outputStream.use { out ->
+                out.write(buildRequestBody(messages, tools).toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+            if (isCancelled?.invoke() == true) throw cancelled()
+
+            val code = conn.responseCode
+            if (code != 200) {
+                val errBody = runCatching {
+                    conn.errorStream?.bufferedReader()?.readText()
+                }.getOrNull().orEmpty().take(500)
+                throw classifyHttpError(code, errBody)
+            }
+
+            return parseSseStream(conn)
+        } catch (e: AiException) {
+            throw e
+        } catch (e: java.io.IOException) {
+            // DNS 失败 / 连接拒绝 / 超时等统一归网络类。
+            throw AiException(AiException.Kind.NETWORK, e.message ?: "连接失败", e)
+        } finally {
+            conn?.disconnect()
+        }
+    }
 
     /** 组装 OpenAI 兼容 /chat/completions 请求体（stream=true）。 */
     private fun buildRequestBody(messages: List<ChatMessage>, tools: List<ToolSpec>): String {
@@ -339,6 +385,8 @@ class OpenAiCompatTransport(
 
             var line = reader.readLine()
             while (line != null) {
+                // 请求级取消：用户点「停止生成」后立即中断 SSE 读取（AbortSignal 语义）。
+                if (isCancelled?.invoke() == true) throw cancelled()
                 val l = line.trim()
                 if (firstLine && l.startsWith("{")) {
                     // 网关忽略 stream=true，返回整体 JSON：读完剩余部分走非流式解析。

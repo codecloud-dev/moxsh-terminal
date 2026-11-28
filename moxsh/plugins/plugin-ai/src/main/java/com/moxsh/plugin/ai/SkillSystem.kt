@@ -111,6 +111,27 @@ object SkillRegistry {
     }
 
     /**
+     * 用 APK 内置离线知识对 system prompt 做**本地检索增强**（RAG，full3「离线知识包」）。
+     *
+     * 按用户本轮输入检索 tldr / 报错解码 / MoX 用法条目，命中则把语料附到 prompt 末尾；
+     * 无命中原样返回（零额外 token）。纯函数、不联网、不落盘，便于单测。
+     *
+     * @param base 已有 system 提示词（身份 + 技能清单）。
+     * @param userQuery 用户本轮输入，作为检索 query。
+     * @param maxEntries 最多引用条目数（控制 token），0 = 关闭增强。
+     */
+    fun augmentWithOfflineKnowledge(
+        base: String,
+        userQuery: String,
+        maxEntries: Int = 3,
+    ): String {
+        if (maxEntries <= 0 || userQuery.isBlank()) return base.trim()
+        val ctx = OfflineKnowledge.asRetrievalContext(userQuery, limit = maxEntries)
+        if (ctx.isEmpty()) return base.trim()
+        return (base.trim() + "\n\n" + ctx.trim()).trim()
+    }
+
+    /**
      * 读取全部开关记录（id -> true/false）。
      * 注意：false 也是有效记录（用户显式关闭过内置技能），与"从未记录"区分。
      */

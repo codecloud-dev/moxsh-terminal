@@ -240,7 +240,9 @@ fun AiChatScreen(
                 InputRow(
                     input = input,
                     enabled = !busy,
+                    busy = busy,
                     onInput = { input = it },
+                    onStop = { executor.cancel() },
                     onSend = {
                         val text = input.text.trim()
                         if (text.isEmpty() || busy) return@InputRow
@@ -604,13 +606,15 @@ private fun GlassConfirmCard(
 // 输入区
 // ---------------------------------------------------------------------------
 
-/** 输入行：玻璃输入框 + 发送按钮（GlassFAB 风格的圆形玻璃按钮）。 */
+/** 输入行：玻璃输入框 + 发送/停止按钮（GlassFAB 风格的圆形玻璃按钮）。 */
 @Composable
 private fun InputRow(
     input: TextFieldValue,
     enabled: Boolean,
+    busy: Boolean,
     onInput: (TextFieldValue) -> Unit,
     onSend: () -> Unit,
+    onStop: () -> Unit,
 ) {
     Row(
         Modifier
@@ -626,17 +630,28 @@ private fun InputRow(
             singleLine = false,
         )
         Spacer(Modifier.width(8.dp))
-        // 发送按钮：GlassFAB 风格（圆形玻璃，箭头字符居中）。
+        // 生成中：按钮变「停止」（方块图标），点击中断 SSE 流/工具循环（AbortSignal）。
+        // 空闲时：发送按钮（↑）；不可用时置灰。
         Box(
             Modifier
                 .size(46.dp)
                 .clip(CircleShape)
-                .background(if (enabled) GlassTokens.surfaceTint else Color.White.copy(alpha = 0.05f))
+                .background(
+                    when {
+                        busy -> Color.White.copy(alpha = 0.18f)
+                        enabled -> GlassTokens.surfaceTint
+                        else -> Color.White.copy(alpha = 0.05f)
+                    }
+                )
                 .border(1.dp, GlassTokens.stroke, CircleShape)
-                .clickable(enabled = enabled, onClick = onSend),
+                .clickable(enabled = busy || enabled, onClick = if (busy) onStop else onSend),
             contentAlignment = Alignment.Center,
         ) {
-            Text("↑", color = GlassTokens.onGlass, fontSize = 18.sp)
+            Text(
+                if (busy) "■" else "↑",
+                color = GlassTokens.onGlass,
+                fontSize = if (busy) 16.sp else 18.sp,
+            )
         }
     }
 }
