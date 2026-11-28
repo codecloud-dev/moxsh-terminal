@@ -463,6 +463,92 @@ pub unsafe extern "C" fn moxsh_clipboard_take(
     })
 }
 
+/// OSC 8 超链接命中测试：`abs_row` 为绝对行号（含 history），`col` 为 0 基列号。
+/// 命中时把 URI 写入 `out`（UTF-8 + NUL）并返回所需字节数（含 NUL）；
+/// 未命中 / 缓冲不足 / 空会话返回 0（Kotlin 侧扩容重试约定与 cwd 一致）。
+///
+/// # Safety
+/// `out` 指向至少 `cap` 字节可写内存，或为 null（仅探测长度）。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_hyperlink_at(
+    sess: *mut TerminalSession,
+    abs_row: c_int,
+    col: c_int,
+    out: *mut c_char,
+    cap: usize,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null() || abs_row < 0 || col < 0 {
+            return 0;
+        }
+        match (*sess).hyperlink_at(abs_row as usize, col as usize) {
+            Some(uri) => write_cstr_buf(out, cap, uri),
+            None => 0,
+        }
+    })
+}
+
+/// 开始把会话输出/输入/resize 录制为 asciinema v2 `.cast`。返回 0 成功，-1 参数非法。
+///
+/// # Safety
+/// `path` 必须指向合法以 NUL 结尾的 UTF-8 字符串。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_cast_start(
+    sess: *mut TerminalSession,
+    path: *const c_char,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null() {
+            return -1;
+        }
+        match read_opt_cstr(path) {
+            Some(p) if !p.is_empty() => {
+                if (*sess).start_cast(&p).is_ok() { 0 } else { -1 }
+            }
+            _ => -1,
+        }
+    })
+}
+
+/// 结束录制并落盘；未录制时也是成功（幂等）。返回 0 成功，-1 写盘失败。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_cast_stop(sess: *mut TerminalSession) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null() {
+            return -1;
+        }
+        if (*sess).stop_cast().is_ok() { 0 } else { -1 }
+    })
+}
+
+/// 会话是否正在录制（1/0，空会话返回 0）。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_cast_recording(sess: *mut TerminalSession) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null() { 0 } else if (*sess).cast_recording() { 1 } else { 0 }
+    })
+}
+
+/// 回放：把字节直接喂给屏幕解析器，不写 PTY、不影响子进程。返回 0 成功。
+///
+/// # Safety
+/// `buf` 指向至少 `len` 字节可读内存。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_inject_output(
+    sess: *mut TerminalSession,
+    buf: *const u8,
+    len: usize,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null() || (buf.is_null() && len > 0) {
+            return -1;
+        }
+        let bytes = if len == 0 { &[][..] } else { std::slice::from_raw_parts(buf, len) };
+        (*sess).inject_output(bytes);
+        0
+    })
+}
+
 // ============ M4：.mox 包 C-ABI（D15，见 moxpkg.rs 模块头规范） ============
 //
 // 错误码（moxpkg::MoxError::to_code）：

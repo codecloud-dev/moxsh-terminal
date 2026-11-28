@@ -1,7 +1,9 @@
 package com.moxsh.ui.terminal
 
+import android.content.Intent
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.net.Uri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -156,6 +158,12 @@ internal fun sgrMouse(button: Int, col: Int, row: Int, press: Boolean,
     return "\u001b[<$cb;${c};${r}${if (press) 'M' else 'm'}"
 }
 
+/** OSC 8 链接只放行常见安全 scheme，避免终端输出诱导打开 `file:` / 自定义敏感协议。 */
+private fun safeLinkScheme(uri: String): Boolean = when (uri.substringBefore(':', "").lowercase()) {
+    "http", "https", "mailto", "tel" -> true
+    else -> false
+}
+
 /**
  * 终端渲染屏（app 侧真实终端）。
  *
@@ -290,22 +298,40 @@ fun TerminalScreen(
                 //       否则抓焦点并拉起软键盘（普通终端文本输入）。
                 .pointerInput(sessionId, cellW, cellH) {
                     detectTapGestures { off ->
-                        if (sessionId > 0L && ExecutionEngine.wantsMouse(sessionId) && cellW > 0f && cellH > 0f) {
-                            // 视口像素 → 1 基行列（与渲染映射一致：可见区第一行=1）
-                            val col = (off.x / cellW).toInt() + 1
-                            val row = (off.y / cellH).toInt() + 1
-                            val seq = sgrMouse(
-                                button = 0, col = col, row = row, press = true,
-                                alt = currentAlt, ctrl = currentCtrl,
-                            ) + sgrMouse(
-                                button = 0, col = col, row = row, press = false,
-                                alt = currentAlt, ctrl = currentCtrl,
-                            )
-                            sendToSession(sessionId, seq)
-                            // 鼠标模式多半是 vim/htop 等全屏程序，不弹软键盘。
-                        } else {
-                            focusRequester.requestFocus()
-                            keyboard?.show()
+                        if (sessionId <= 0L || cellW <= 0f || cellH <= 0f) return@detectTapGestures
+                        val visCol = (off.x / cellW).toInt()
+                        val visRow = (off.y / cellH).toInt()
+                        // 与 Canvas 绘制使用同一套映射：绝对行 = startRow + 可见行号。
+                        val total = ExecutionEngine.totalRows(sessionId)
+                        val maxOffset = (total - rows).coerceAtLeast(0)
+                        val startRow = (total - rows - scrollOffset.coerceIn(0, maxOffset)).coerceAtLeast(0)
+                        val link = ExecutionEngine.hyperlinkAt(sessionId, startRow + visRow, visCol)
+                        when {
+                            // OSC 8 超链接优先于鼠标模式（现代终端的点击语义）。
+                            link != null && safeLinkScheme(link) -> runCatching {
+                                ctx.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(link))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                            ExecutionEngine.wantsMouse(sessionId) -> {
+                                // 视口像素 → 1 基行列（与渲染映射一致：可见区第一行=1）
+                                val col = visCol + 1
+                                val row = visRow + 1
+                                val seq = sgrMouse(
+                                    button = 0, col = col, row = row, press = true,
+                                    alt = currentAlt, ctrl = currentCtrl,
+                                ) + sgrMouse(
+                                    button = 0, col = col, row = row, press = false,
+                                    alt = currentAlt, ctrl = currentCtrl,
+                                )
+                                sendToSession(sessionId, seq)
+                                // 鼠标模式多半是 vim/htop 等全屏程序，不弹软键盘。
+                            }
+                            else -> {
+                                focusRequester.requestFocus()
+                                keyboard?.show()
+                            }
                         }
                     }
                 }

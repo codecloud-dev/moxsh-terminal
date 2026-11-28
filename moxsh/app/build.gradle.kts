@@ -121,6 +121,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true // 插件 IPC：对外 AIDL 接口（受 PLUGIN_IPC 权限守卫）
     }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.15" }
 

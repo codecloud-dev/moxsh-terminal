@@ -35,6 +35,11 @@ class TerminalCore {
     external fun nativeInputModes(sess: Long): Int
     external fun nativeCwd(sess: Long, buf: ByteArray): Int
     external fun nativeClipboardTake(sess: Long, buf: ByteArray): Int
+    external fun nativeHyperlinkAt(sess: Long, absRow: Int, col: Int, buf: ByteArray): Int
+    external fun nativeCastStart(sess: Long, path: String): Int
+    external fun nativeCastStop(sess: Long): Int
+    external fun nativeCastRecording(sess: Long): Int
+    external fun nativeInjectOutput(sess: Long, buf: ByteArray): Int
 
     /** 打开一个终端会话；失败返回 null。 */
     fun open(command: String, cols: Int, rows: Int): Session? {
@@ -98,6 +103,19 @@ class TerminalCore {
         /** 取走 OSC 52 请求写入的剪贴板内容（消费语义；无则 null）。 */
         fun takeClipboard(): String? = readStringGetter { core.nativeClipboardTake(ptr, it) }
             .takeIf { it.isNotEmpty() }
+
+        /** OSC 8 超链接命中（绝对行号 + 0 基列号）；无命中返回 null。 */
+        fun hyperlinkAt(absRow: Int, col: Int): String? =
+            readStringGetter { core.nativeHyperlinkAt(ptr, absRow, col, it) }
+                .takeIf { it.isNotEmpty() }
+
+        /** 开始 / 结束 asciinema v2 录制，返回 0 成功。 */
+        fun startCast(path: String): Int = core.nativeCastStart(ptr, path)
+        fun stopCast(): Int = core.nativeCastStop(ptr)
+        fun castRecording(): Boolean = core.nativeCastRecording(ptr) == 1
+
+        /** 回放：把字节喂给屏幕（不经 PTY），驱动重绘由调用方负责。 */
+        fun injectOutput(bytes: ByteArray): Int = core.nativeInjectOutput(ptr, bytes)
 
         /**
          * 字符串型 native getter 的通用读法：两段式——先小缓冲探测，

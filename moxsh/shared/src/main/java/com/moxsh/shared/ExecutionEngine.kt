@@ -167,6 +167,9 @@ object ExecutionEngine {
     /** 当前行数。 */
     fun rows(id: Long): Int = sessions[id]?.rows ?: 0
 
+    /** 当前会话 id 列表（升序），供插件 IPC 枚举。 */
+    fun sessionIds(): LongArray = sessions.keys.sorted().toLongArray()
+
     /** 程序是否要求鼠标上报（?1000/1002/1003）。UI 据此编码鼠标事件。 */
     fun wantsMouse(id: Long): Boolean = sessions[id]?.wantsMouse() ?: false
 
@@ -178,6 +181,19 @@ object ExecutionEngine {
 
     /** 取走 OSC 52 请求写入的剪贴板内容（消费语义；无则 null）。 */
     fun takeClipboard(id: Long): String? = sessions[id]?.takeClipboard()
+
+    /** OSC 8 超链接命中（绝对行 + 0 基列）；无命中返回 null。 */
+    fun hyperlinkAt(id: Long, absRow: Int, col: Int): String? =
+        sessions[id]?.hyperlinkAt(absRow, col)
+
+    /** asciinema v2 录制控制（返回 0 成功）。 */
+    fun startCast(id: Long, path: String): Boolean = sessions[id]?.startCast(path) == 0
+    fun stopCast(id: Long): Boolean = sessions[id]?.stopCast() == 0
+    fun castRecording(id: Long): Boolean = sessions[id]?.castRecording() == true
+
+    /** 回放注入：把字节喂给屏幕解析，不写 PTY。 */
+    fun injectOutput(id: Long, bytes: ByteArray): Boolean =
+        sessions[id]?.injectOutput(bytes) == 0
 
     /**
      * 粘贴文本到会话：若程序开启括号粘贴(?2004)，用 `ESC[200~ ... ESC[201~` 包裹，

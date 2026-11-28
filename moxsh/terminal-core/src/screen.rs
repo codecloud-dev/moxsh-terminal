@@ -25,6 +25,8 @@ pub const ATTR_UNDERLINE: u16 = 1 << 2;
 pub const ATTR_BLINK: u16 = 1 << 3;
 pub const ATTR_INVERSE: u16 = 1 << 4;
 pub const ATTR_DIM: u16 = 1 << 5;
+/// 行尾自动换行标记（内部用，不参与 SGR 渲染）：resize 回流时据此拼接逻辑行。
+pub const ATTR_WRAP: u16 = 1 << 6;
 
 impl Cell {
     pub fn blank() -> Cell {
@@ -304,6 +306,14 @@ impl Screen {
         &mut self.cells[r * self.cols + c]
     }
 
+    /// 在当前行最后一格打自动换行标记：resize 回流据此识别“这一行是被折行出来的”。
+    fn mark_wrap(&mut self) {
+        let y = self.cursor_y.min(self.rows.saturating_sub(1));
+        let x = self.cols.saturating_sub(1);
+        self.cell_at_mut(y, x).attrs |= ATTR_WRAP;
+        self.mark(y);
+    }
+
     pub(crate) fn mark(&mut self, r: usize) {
         self.dirty.insert(self.history.len() + r);
     }
@@ -311,14 +321,20 @@ impl Screen {
     /// 写入一个码点（处理自动换行与宽字符占用）。
     pub fn put_char(&mut self, code: u32) {
         let w = wcwidth(code) as usize;
-        let w = w.max(1);
+        // 组合符 / 变体选择符 / ZWJ 宽度为 0：不能当作独立字形推进光标，
+        // 否则 `e + U+0301` 会多占一格并把后续字符挤掉（复合 emoji 同理）。
+        if w == 0 {
+            return;
+        }
         if self.pending_wrap && self.auto_wrap {
+            self.mark_wrap();
             self.carriage_return();
             self.line_feed();
             self.pending_wrap = false;
         }
         if self.cursor_x + w > self.cols {
             if self.auto_wrap {
+                self.mark_wrap();
                 self.carriage_return();
                 self.line_feed();
             } else {
@@ -672,25 +688,132 @@ impl Screen {
         // 与 new 同款纵深防御：外部直接调 Rust API 也应拒绝 0 尺寸。
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let mut new_cells = vec![Cell::default(); cols * rows];
-        let copy_r = self.rows.min(rows);
-        let copy_c = self.cols.min(cols);
-        for r in 0..copy_r {
-            for c in 0..copy_c {
-                new_cells[r * cols + c] = self.cells[r * self.cols + c];
+        let old_cols = self.cols;
+        let old_rows = self.rows;
+
+        // 1) 拍平历史 + 当前网格（绝对行 0..history.len()+rows）。
+        let mut raw: Vec<Vec<Cell>> = Vec::with_capacity(self.history.len() + self.rows);
+        for i in 0..self.history.len() {
+            raw.push(self.history.get(i).cells.clone());
+        }
+        for r in 0..self.rows {
+            raw.push(self.cells[r * old_cols..(r + 1) * old_cols].to_vec());
+        }
+
+        // 2) 用 ATTR_WRAP 把物理行还原成逻辑行；map_old[abs] = (输出逻辑行起点, 行内偏移)。
+        let mut map_old: Vec<(usize, usize)> = vec![(0, 0); raw.len()];
+        type LogicalLine = (Vec<Cell>, Vec<(usize, usize)>);
+        let mut logical: Vec<LogicalLine> = Vec::new(); // (cells, (abs, offset_in_logical))
+        let mut acc: Vec<Cell> = Vec::new();
+        let mut acc_map: Vec<(usize, usize)> = Vec::new();
+        for (abs, row) in raw.iter().enumerate() {
+            if !acc.is_empty() || !acc_map.is_empty() {
+                let prev_wrapped = raw[abs - 1].last().is_some_and(|c| c.attrs & ATTR_WRAP != 0);
+                if !prev_wrapped {
+                    logical.push((std::mem::take(&mut acc), std::mem::take(&mut acc_map)));
+                }
+            }
+            acc_map.push((abs, acc.len()));
+            acc.extend(row.iter().cloned());
+        }
+        if !acc.is_empty() || !acc_map.is_empty() {
+            logical.push((acc, acc_map));
+        }
+
+        // 3) 按新宽度重新拆行，并重算 shell/hyperlink 的绝对行与列映射。
+        let mut output: Vec<Vec<Cell>> = Vec::new();
+        for (cells, row_map) in logical {
+            let base_row = output.len();
+            // 只回流真实内容；整屏空白行不能被拆成 (cols + 余数) 两行。
+            let total = cells
+                .iter()
+                .rposition(|c| c.code != 0 || c.fg != 0 || c.bg != 0 || (c.attrs & !ATTR_WRAP) != 0)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            if total == 0 {
+                output.push(vec![Cell::default(); cols]);
+                for (abs, _) in row_map {
+                    if abs < map_old.len() {
+                        map_old[abs] = (base_row, 0);
+                    }
+                }
+                continue;
+            }
+            for chunk in (0..total).step_by(cols) {
+                let mut line: Vec<Cell> = cells[chunk..(chunk + cols).min(total)].to_vec();
+                for cell in &mut line {
+                    cell.attrs &= !ATTR_WRAP; // 清掉旧标记再按新宽度重打
+                }
+                if line.len() == cols && chunk + cols < total {
+                    line[cols - 1].attrs |= ATTR_WRAP;
+                }
+                line.resize(cols, Cell::default());
+                output.push(line);
+            }
+            for (abs, offset) in row_map {
+                if abs < map_old.len() {
+                    map_old[abs] = (base_row, offset);
+                }
             }
         }
-        self.cells = new_cells;
+        if output.is_empty() {
+            output.push(vec![Cell::default(); cols]);
+            map_old.iter_mut().for_each(|m| *m = (0, 0));
+        }
+
+        fn remap(old_abs: usize, old_col: usize, map: &[(usize, usize)], old_cols: usize,
+                 cols: usize, max_row: usize) -> (usize, usize) {
+            let (base, offset) = map.get(old_abs).copied().unwrap_or((0, 0));
+            let col = old_col.min(old_cols.saturating_sub(1));
+            let target = offset + col;
+            (
+                (base + target / cols).min(max_row),
+                target % cols,
+            )
+        }
+        let max_row = output.len().saturating_sub(1);
+        let cursor_abs = self.history.len() + self.cursor_y.min(old_rows.saturating_sub(1));
+        let saved_abs = self.history.len() + self.saved_y.min(old_rows.saturating_sub(1));
+        let (nr, nc) = remap(cursor_abs, self.cursor_x, &map_old, old_cols, cols, max_row);
+        let (nsy, nsx) = remap(saved_abs, self.saved_x, &map_old, old_cols, cols, max_row);
+        self.cursor_x = nc;
+        self.cursor_y = nr.min(rows.saturating_sub(1));
+        self.saved_x = nsx;
+        self.saved_y = nsy.min(rows.saturating_sub(1));
+        for m in &mut self.shell_marks {
+            let (r, c) = remap(m.row, m.col, &map_old, old_cols, cols, max_row);
+            m.row = r;
+            m.col = c;
+        }
+        for h in &mut self.hyperlinks {
+            let (base, offset) = map_old.get(h.row).copied().unwrap_or((0, 0));
+            let start_target = offset + h.col_start.min(old_cols.saturating_sub(1));
+            let end_target = offset + h.col_end.max(h.col_start).min(old_cols.saturating_sub(1));
+            h.row = (base + start_target / cols).min(max_row);
+            h.col_start = start_target % cols;
+            h.col_end = if base + end_target / cols > h.row {
+                cols // 跨到下一行：区间延伸到本行末尾
+            } else {
+                (end_target % cols).max(h.col_start)
+            };
+        }
+
+        // 4) 尾部 rows 行作可见屏，其余回历史环。
+        let keep = output.len().min(rows);
+        let split = output.len() - keep;
+        self.history = crate::ring::RingBuffer::new(self.max_history);
+        for line in &output[..split] {
+            self.history.push(Line { cells: line.clone() });
+        }
+        self.cells = vec![Cell::default(); cols * rows];
+        for (r, line) in output[split..].iter().enumerate() {
+            self.cells[r * cols..(r + 1) * cols].copy_from_slice(&line[..cols]);
+        }
+
         self.cols = cols;
         self.rows = rows;
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
-        self.cursor_x = self.cursor_x.min(cols.saturating_sub(1));
-        self.cursor_y = self.cursor_y.min(rows.saturating_sub(1));
-        // P1 修复：save/restore 的光标同样要随 resize 钳制，
-        // 否则 ESC7 → 缩小 → ESC8 恢复出越界光标，后续写格 panic。
-        self.saved_x = self.saved_x.min(cols.saturating_sub(1));
-        self.saved_y = self.saved_y.min(rows.saturating_sub(1));
         self.pending_wrap = false;
         self.dirty.clear();
     }
@@ -815,6 +938,19 @@ mod tests {
         assert_eq!(wcwidth('A' as u32), 1);
     }
 
+    /// 组合符 / 变体选择符不占格：e + U+0301 后写 x，应落在第 2 格而非第 3 格。
+    #[test]
+    fn combining_mark_does_not_advance_cursor() {
+        let mut s = Screen::new(8, 2, 8);
+        s.put_char('e' as u32);
+        s.put_char(0x0301); // COMBINING ACUTE ACCENT
+        s.put_char(0xFE0F); // VARIATION SELECTOR-16
+        s.put_char('x' as u32);
+        assert_eq!(s.cell_at(0, 0).code, 'e' as u32);
+        assert_eq!(s.cell_at(0, 1).code, 'x' as u32);
+        assert_eq!(s.cursor_x, 2);
+    }
+
     /// M5-2：put_char 推进光标；写满一行后回绕到下一行行首；
     /// auto_wrap 关闭时钳制在行尾覆盖写入。
     #[test]
@@ -928,6 +1064,52 @@ mod tests {
         assert_eq!(s.cell_at(0, 4).code, 0); // 新增列空白
         assert_eq!((s.cursor_x, s.cursor_y), (4, 0)); // 原光标仍在界内
         assert!(s.dirty.is_empty()); // resize 清脏标记（下一帧全量重绘）
+    }
+
+    /// 窗口变宽：被自动折行的两段重新拼回一行（文心 full1:751 reflow）。
+    #[test]
+    fn resize_reflow_joins_wrapped_lines() {
+        let mut s = Screen::new(4, 2, 8);
+        for ch in "abcdefgh".chars() {
+            s.put_char(ch as u32);
+        }
+        assert_eq!(s.cell_at(0, 3).attrs & ATTR_WRAP, ATTR_WRAP);
+        s.resize(8, 2);
+        let joined: String = (0..8).map(|c| char::from_u32(s.cell_at(0, c).code).unwrap()).collect();
+        assert_eq!(joined, "abcdefgh");
+        assert_eq!(s.cell_at(0, 7).attrs & ATTR_WRAP, 0);
+    }
+
+    /// 窗口变窄：长行按新宽度重新折行，并保留每段的续行标记。
+    #[test]
+    fn resize_reflow_splits_long_line() {
+        let mut s = Screen::new(8, 2, 8);
+        for ch in "abcdefghi".chars() {
+            s.put_char(ch as u32);
+        }
+        s.resize(4, 4);
+        let row = |r: usize| -> String {
+            (0..4).map(|c| { let v = s.cell_at(r, c).code; if v == 0 { ' ' } else { char::from_u32(v).unwrap_or(' ') } }).collect()
+        };
+        assert_eq!(row(0), "abcd");
+        assert_eq!(row(1), "efgh");
+        assert_eq!(row(2), "i   ");
+        assert_eq!(s.cell_at(0, 3).attrs & ATTR_WRAP, ATTR_WRAP);
+        assert_eq!(s.cell_at(1, 3).attrs & ATTR_WRAP, ATTR_WRAP);
+    }
+
+    /// 显式换行不是折行：resize 不得把两条独立命令拼成一行。
+    #[test]
+    fn resize_reflow_keeps_explicit_newline_separate() {
+        let mut s = Screen::new(4, 2, 8);
+        s.put_char('a' as u32);
+        s.carriage_return();
+        s.line_feed();
+        s.put_char('b' as u32);
+        s.resize(8, 2);
+        assert_eq!(s.cell_at(0, 0).code, 'a' as u32);
+        assert_eq!(s.cell_at(0, 1).code, 0);
+        assert_eq!(s.cell_at(1, 0).code, 'b' as u32);
     }
 
     /// DECSC/DECRC 必须同时保存/恢复 SGR（文心审计项：vim 切回颜色错乱）。

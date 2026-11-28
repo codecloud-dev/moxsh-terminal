@@ -3,6 +3,8 @@ package com.moxsh
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -10,7 +12,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
@@ -47,6 +51,7 @@ import com.moxsh.shared.ExecutionEngine
 import com.moxsh.ui.ai.AiPanel
 import com.moxsh.ui.component.GlassBackdrop
 import com.moxsh.ui.component.GlassBottomBar
+import com.moxsh.ui.component.ExtraKey
 import com.moxsh.ui.component.GlassFAB
 import com.moxsh.ui.component.GlassSurface
 import com.moxsh.ui.component.GlassTokens
@@ -63,6 +68,10 @@ import com.moxsh.ui.session.SessionEnv
 import com.moxsh.ui.settings.GlassIconButton
 import com.moxsh.ui.settings.MoxshPrefs
 import com.moxsh.ui.settings.SettingsScreen
+import com.moxsh.ui.terminal.CastReplay
+import com.moxsh.ui.terminal.CastReplayDialog
+import com.moxsh.ui.terminal.ExtraKeysEditorDialog
+import com.moxsh.ui.terminal.ExtraKeysPrefs
 import com.moxsh.ui.terminal.TerminalScreen
 import com.moxsh.ui.terminal.sendToSession
 import com.moxsh.ui.theme.MoxshGlassTheme
@@ -130,6 +139,21 @@ fun MoxshRoot() {
         var frameTick by remember { mutableLongStateOf(0L) }
         var ctrlActive by remember { mutableStateOf(false) }
         var altActive by remember { mutableStateOf(false) }
+        // 分屏（full1:759）：两个独立 PTY 会话并排/上下，标签页切换复用已有会话列表。
+        var splitPanes by remember { mutableStateOf(false) }
+        var splitVertical by remember { mutableStateOf(false) }
+        var secondaryId by remember { mutableLongStateOf(-1L) }
+        // 可自定义扩展键位（长按 / 横滑宏）
+        var extraKeys by remember { mutableStateOf<List<ExtraKey>>(ExtraKeysPrefs.load(context)) }
+        var showKeyEditor by remember { mutableStateOf(false) }
+        // asciinema 录制 / 回放（full3:201），存应用外部文档目录方便导出。
+        val castDir = remember {
+            File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "casts").apply { mkdirs() }
+        }
+        var recording by remember { mutableStateOf(false) }
+        var currentCastPath by remember { mutableStateOf<String?>(null) }
+        var showReplay by remember { mutableStateOf(false) }
+        val replayScope = rememberCoroutineScope()
 
         /** 新建会话：先按 80x24 打开 PTY，TerminalScreen 布局完成后按真实网格 resize。 */
         fun newSession(
@@ -152,11 +176,19 @@ fun MoxshRoot() {
 
         /** 关闭会话：停泵 + 销毁 PTY，并切到相邻会话。 */
         fun closeSession(id: Long) {
+            if (recording && id == activeId) {
+                ExecutionEngine.stopCast(id)
+                recording = false
+            }
             ExecutionEngine.stopPump(id)
             ExecutionEngine.destroySession(id)
             MoxshSessionService.uiOwnedSessions.remove(id)
             val next = sessions.filterNot { it.id == id }
             sessions = next
+            if (id == secondaryId) {
+                secondaryId = next.firstOrNull { it.id != activeId }?.id ?: -1L
+                if (secondaryId < 0L) splitPanes = false
+            }
             activeId = when {
                 next.isEmpty() -> -1L
                 next.any { it.id == activeId } -> activeId
@@ -166,12 +198,69 @@ fun MoxshRoot() {
         }
 
         fun switchSession(id: Long) {
-            activeId = id
-            ExecutionEngine.activeSessionId = id
+            // 分屏时点副窗标签 = 交换两窗，避免两个 pane 指向同一会话。
+            if (splitPanes && id == secondaryId && activeId != secondaryId) {
+                secondaryId = activeId
+                activeId = id
+            } else {
+                activeId = id
+            }
+            ExecutionEngine.activeSessionId = activeId
+        }
+
+        fun toggleSplit() {
+            if (splitPanes) {
+                splitPanes = false
+                secondaryId = -1L
+                return
+            }
+            val primary = activeId
+            val other = sessions.firstOrNull { it.id != primary }
+            if (other != null) {
+                secondaryId = other.id
+            } else {
+                // 只有一个会话时自动开一个作为副窗，保持“一键分屏”语义。
+                newSession("分屏 ${sessions.size + 1}")
+                secondaryId = activeId
+                activeId = primary
+                ExecutionEngine.activeSessionId = primary
+            }
+            splitPanes = true
         }
 
         fun renameSession(id: Long, name: String) {
             sessions = sessions.map { if (it.id == id) it.copy(name = name) else it }
+        }
+
+        fun toggleRecord() {
+            val id = activeId
+            if (id <= 0L) return
+            if (recording) {
+                ExecutionEngine.stopCast(id)
+                recording = false
+                Toast.makeText(context, "录制已保存：$currentCastPath", Toast.LENGTH_LONG).show()
+            } else {
+                val file = File(castDir, "moxsh-${System.currentTimeMillis()}.cast")
+                if (ExecutionEngine.startCast(id, file.absolutePath)) {
+                    currentCastPath = file.absolutePath
+                    recording = true
+                    Toast.makeText(context, "开始录制：${file.name}", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "录制启动失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        fun replayCast(file: File) {
+            val id = activeId
+            showReplay = false
+            if (id <= 0L) return
+            replayScope.launch {
+                runCatching {
+                    val events = CastReplay.parse(file.readText())
+                    CastReplay.play(id, events) { frameTick++ }
+                }
+            }
         }
 
         // 首启自动开一个 shell；本地包导入
@@ -245,6 +334,17 @@ fun MoxshRoot() {
                     onOpenAccount = { context.startActivity(Intent(context, LoginActivity::class.java)) },
                     onOpenPlugins = { showPluginsTemp = true },
                     onNewSession = { newSession() },
+                    splitPanes = splitPanes,
+                    splitVertical = splitVertical,
+                    secondarySession = sessions.firstOrNull { it.id == secondaryId },
+                    onSwitchSession = { switchSession(it) },
+                    onToggleSplit = { toggleSplit() },
+                    onToggleSplitOrientation = { splitVertical = !splitVertical },
+                    extraKeys = extraKeys,
+                    onEditKeys = { showKeyEditor = true },
+                    recording = recording,
+                    onToggleRecord = { toggleRecord() },
+                    onReplay = { showReplay = true },
                     bootState = bootState,
                     onRetry = {
                         retryScope.launch { BootstrapState.begin(context) }
@@ -310,6 +410,27 @@ fun MoxshRoot() {
             if (showWizard) {
                 OnboardingWizard(onFinish = { showWizard = false })
             }
+            if (showReplay) {
+                CastReplayDialog(
+                    files = castDir.listFiles()
+                        ?.filter { it.isFile && it.extension == "cast" }
+                        ?.sortedByDescending { it.lastModified() }
+                        ?: emptyList(),
+                    onReplay = { replayCast(it) },
+                    onDismiss = { showReplay = false },
+                )
+            }
+            if (showKeyEditor) {
+                ExtraKeysEditorDialog(
+                    keys = extraKeys,
+                    onSave = { saved ->
+                        ExtraKeysPrefs.save(context, saved)
+                        extraKeys = saved
+                        showKeyEditor = false
+                    },
+                    onDismiss = { showKeyEditor = false },
+                )
+            }
 
             // ---- 底部三页导航 ----
             MoxshBottomNav(
@@ -344,6 +465,17 @@ private fun TerminalPage(
     onOpenAccount: () -> Unit,
     onOpenPlugins: () -> Unit,
     onNewSession: () -> Unit,
+    splitPanes: Boolean,
+    splitVertical: Boolean,
+    secondarySession: MoxSession?,
+    onSwitchSession: (Long) -> Unit,
+    onToggleSplit: () -> Unit,
+    onToggleSplitOrientation: () -> Unit,
+    extraKeys: List<ExtraKey>,
+    onEditKeys: () -> Unit,
+    recording: Boolean,
+    onToggleRecord: () -> Unit,
+    onReplay: () -> Unit,
     bootState: BootstrapState.State,
     onRetry: () -> Unit,
     onImport: () -> Unit,
@@ -384,21 +516,106 @@ private fun TerminalPage(
             GlassIconButton("☀") { onOpenControl() }
         }
 
-        // ---- 终端区 ----
+        // ---- 会话标签页（wezterm 式）：切换 / 新建 / 分屏 / 横纵切换 ----
         if (activeSession != null) {
-            composableKey(activeSession.id) {
-                TerminalScreen(
-                    sessionId = activeSession.id,
-                    tick = frameTick,
-                    fontSizeSp = fontSizeSp,
-                    onFontSizeChange = onFontSizeChange,
-                    ctrlActive = ctrlActive,
-                    altActive = altActive,
-                    onModifiersConsumed = onModifiersConsumed,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(10.dp),
-                )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                sessions.forEach { s ->
+                    val selected = s.id == activeSession.id || (splitPanes && s.id == secondarySession?.id)
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) Color.White.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.07f))
+                            .clickable { onSwitchSession(s.id) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(s.name, color = GlassTokens.onGlass, fontSize = 12.sp, maxLines = 1)
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
+                GlassIconButton("＋") { onNewSession() }
+                Spacer(Modifier.width(4.dp))
+                GlassIconButton(if (splitPanes) "⊟" else "⊞") { onToggleSplit() }
+                if (splitPanes) {
+                    Spacer(Modifier.width(4.dp))
+                    GlassIconButton(if (splitVertical) "↔" else "↕") { onToggleSplitOrientation() }
+                }
+                Spacer(Modifier.width(4.dp))
+                GlassIconButton(if (recording) "⏹" else "⏺") { onToggleRecord() }
+                Spacer(Modifier.width(4.dp))
+                GlassIconButton("⏵") { onReplay() }
+                Spacer(Modifier.width(4.dp))
+                GlassIconButton("⌨") { onEditKeys() }
+            }
+        }
+
+        // ---- 终端区：单窗 / 双窗分屏（每个 pane 一个独立 PTY 会话）----
+        if (activeSession != null) {
+            // 单个 pane 的复用函数：小标题条可点选为活动窗，正文仍是完整 TerminalScreen。
+            @Composable
+            fun pane(session: MoxSession, modifier: Modifier) {
+                Column(modifier) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onSwitchSession(session.id) }
+                            .padding(horizontal = 12.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (session.id == activeSession.id) "● ${session.name}" else "○ ${session.name}",
+                            color = if (session.id == activeSession.id) GlassTokens.onGlass else GlassTokens.onGlassDim,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    composableKey(session.id) {
+                        TerminalScreen(
+                            sessionId = session.id,
+                            tick = frameTick,
+                            fontSizeSp = fontSizeSp,
+                            onFontSizeChange = onFontSizeChange,
+                            ctrlActive = ctrlActive,
+                            altActive = altActive,
+                            onModifiersConsumed = onModifiersConsumed,
+                            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                        )
+                    }
+                }
+            }
+
+            if (splitPanes && secondarySession != null && secondarySession.id != activeSession.id) {
+                if (splitVertical) {
+                    Column {
+                        pane(activeSession, Modifier.weight(1f))
+                        pane(secondarySession, Modifier.weight(1f))
+                    }
+                } else {
+                    Row {
+                        pane(activeSession, Modifier.weight(1f))
+                        pane(secondarySession, Modifier.weight(1f))
+                    }
+                }
+            } else {
+                composableKey(activeSession.id) {
+                    TerminalScreen(
+                        sessionId = activeSession.id,
+                        tick = frameTick,
+                        fontSizeSp = fontSizeSp,
+                        onFontSizeChange = onFontSizeChange,
+                        ctrlActive = ctrlActive,
+                        altActive = altActive,
+                        onModifiersConsumed = onModifiersConsumed,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(10.dp),
+                    )
+                }
             }
         } else {
             GlassSurface(
@@ -445,6 +662,7 @@ private fun TerminalPage(
             onToggleCtrl = onToggleCtrl,
             onToggleAlt = onToggleAlt,
             onKey = { seq -> activeSession?.let { sendToSession(it.id, seq) } },
+            keys = extraKeys,
         )
         }
         // ---- 新建会话（Box 直接子节点，align 在 BoxScope 内生效）----

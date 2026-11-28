@@ -27,6 +27,16 @@
   - **OSC 7 CWD / OSC 52 剪贴板**：内核解析结果可被 UI 读取（剪贴板取后清空，消费语义）。
 - **Ctrl-R 命令历史模糊搜索（full1:760）**：新增 `FuzzyHistory.kt`（子序列匹配 + 连续/词首/前缀/完全相等评分，返回高亮下标）与 `HistorySearchSheet.kt`——ExtraKeys 的 Ctrl+R 与物理键盘 Ctrl+R 都能唤起，空查询显示最近命令，↑↓ 选择、Enter 直接回填 PTY 执行、Esc 关闭，命中字符高亮。配套 `CommandHistoryStore` 新增与云同步无关的本地历史（filesDir/command_history.jsonl，上限 1000 条），解决「只在开着云同步时才有历史」的断点。
 - **Termux 一键迁移（full3:204）**：新增 `TermuxImporter.kt`，只读扫描旧 `~/.termux/colors.properties`、`termux.properties` 与 `$PREFIX/var/lib/dpkg/status`（回退 `installed-packages.txt`），生成可预览的 `ImportPlan`；`apply()` 把配色/行为项/包清单写入 MoX 环境，不支持的键明确提示而非静默丢弃，包清单只导名字、不自动 apt install。
+- **OSC 8 超链接点击（full1:750/839）**：新增 `moxsh_hyperlink_at` C-ABI → JNI → `ExecutionEngine.hyperlinkAt`，点击终端里的 OSC 8 链接直接走系统浏览器；只放行 `http/https/mailto/tel`，避免终端输出诱导打开 `file:` 等敏感协议。优先于鼠标模式命中。
+- **会话标签页 + 水平/垂直分屏（full1:759）**：顶栏下方新增会话标签条（切换／新建／分屏／横纵切换）；分屏同时渲染两个独立 PTY 会话，点 pane 标题切换活动窗，关闭会话时自动收敛 pane。复用现有 `frameTick` 重绘与多会话泵，不动内核。
+- **扩展键位行 + 长按/横滑宏（full3:203）**：`ExtraKey` 支持「点按 / 长按 / 横滑」三段序列与修饰键模式，`ExtraKeysPrefs` 本地持久化；标签栏 ⌨ 打开编辑器可逐键改序列（`\e \t \r \n`），一键恢复默认。内置 `ls` / `git` 两条常用命令宏，超宽键位行可横向滚动。
+- **插件 IPC 化（full1:761）**：新增受 `com.moxsh.permission.PLUGIN_IPC`（dangerous）守卫的 AIDL 服务与 ContentProvider 双入口——外部应用可 `sendInput` / `cwd` / `listSessions`，输入上限 4096 字符，仅投递到已存在 PTY，不暴露文件或任意命令执行。AIDL 已在 app 模块启用。
+- **`.cast` 录制 / 回放真正接线（full3:201）**：`TerminalSession` 在 pump/write/resize 路径记录输出 / 输入 / 尺寸事件，`moxsh_cast_start/stop/recording` 与 `moxsh_inject_output` 经 JNI 暴露；UI 标签栏 ⏺/⏹ 录制到外部文档目录的 `casts/`，⏵ 选择录制按原时间轴回放（只注入屏幕输出，不向 shell 重发输入）。
+- **resize 行回流 + 组合符修正（full1:751）**：窗口变宽时自动折行段落重新拼回逻辑行，变窄时按新宽度重折；用 `ATTR_WRAP` 记录续行，显式 `\n` 不会被误合并；同时重映射 OSC 133 / OSC 8 标记的行列。组合符 / 变体选择符 / ZWJ 宽度为 0，不再多占一格挤掉后续字符。
+
+### 范围说明
+
+- **Sixel / Kitty 图像未实现**：当前 Cell 固定 16 字节、渲染管线只认字符格，接入位图需要改 C-ABI、Cell 布局和 Canvas 绘制整条链路。按“有的可能不对劲，你小心点”的要求，不做半成品占位；其余建议均已落地或已在先前批次落地。
 
 ### 修复
 

@@ -8,9 +8,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Switch
@@ -232,6 +236,40 @@ fun GlassTopBar(
 }
 
 /**
+ * 一个可自定义的扩展键：点按发 [tap]，长按发 [longPress]，横向滑动发 [swipe]。
+ * 序列支持可读转义：`\e`=ESC、`\t`=Tab、`\r`=回车、`\n`=换行。
+ * [modifier] 为 true 时不发序列，只切换 Ctrl/Alt 修饰态（由调用方持有）。
+ */
+data class ExtraKey(
+    val label: String,
+    val tap: String = "",
+    val longPress: String = "",
+    val swipe: String = "",
+    val modifier: Boolean = false,
+)
+
+/** 把配置里的可读转义还原为真实控制字符。 */
+fun decodeKeySeq(s: String): String = s
+    .replace("\\e", "\u001b")
+    .replace("\\t", "\t")
+    .replace("\\r", "\r")
+    .replace("\\n", "\n")
+
+/** 内置默认键位（与既有行为一致，另附两条常用命令宏）。 */
+val DEFAULT_EXTRA_KEYS: List<ExtraKey> = listOf(
+    ExtraKey("Ctrl", modifier = true),
+    ExtraKey("Alt", modifier = true),
+    ExtraKey("Tab", tap = "\t"),
+    ExtraKey("↑", tap = "\u001b[A"),
+    ExtraKey("↓", tap = "\u001b[B"),
+    ExtraKey("←", tap = "\u001b[D"),
+    ExtraKey("→", tap = "\u001b[C"),
+    ExtraKey("ESC", tap = "\u001b"),
+    ExtraKey("ls", tap = "ls\r", longPress = "ls -la\r", swipe = "clear\r"),
+    ExtraKey("git", tap = "git status\r", longPress = "git log --oneline\r", swipe = "cd ..\r"),
+)
+
+/**
  * 玻璃底部 ExtraKeys 栏：真正可向 PTY 发送按键的扩展键盘行。
  *
  * 行为约定：
@@ -255,27 +293,19 @@ fun GlassBottomBar(
     onToggleCtrl: () -> Unit = {},
     onToggleAlt: () -> Unit = {},
     onKey: (String) -> Unit = {},
+    keys: List<ExtraKey> = DEFAULT_EXTRA_KEYS,
 ) {
-    // 键位 -> VT 序列；null 表示修饰键（点击只切换状态，不直接发送）。
-    val keys: List<Pair<String, String?>> = listOf(
-        "Ctrl" to null,
-        "Alt" to null,
-        "Tab" to "\t",
-        "↑" to "\u001b[A",
-        "↓" to "\u001b[B",
-        "←" to "\u001b[D",
-        "→" to "\u001b[C",
-        "ESC" to "\u001b",
-    )
+    val effective = keys.ifEmpty { DEFAULT_EXTRA_KEYS }
     GlassSurface(modifier.padding(10.dp).fillMaxWidth(), tint = GlassTokens.surfaceTint) {
         Row(
-            Modifier.fillMaxWidth(),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            keys.forEach { (label, seq) ->
+            effective.forEach { key ->
                 // 修饰键激活时高亮，向用户明确"下一个字符会被修饰"
-                val active = (label == "Ctrl" && ctrlActive) || (label == "Alt" && altActive)
-                val interaction = remember { MutableInteractionSource() }
+                val active = (key.label.equals("Ctrl", true) && ctrlActive) ||
+                    (key.label.equals("Alt", true) && altActive)
+                val interaction = remember(key.label) { MutableInteractionSource() }
                 Box(
                     Modifier
                         .glassPress(interaction, pressedScale = 0.92f)
@@ -286,16 +316,40 @@ fun GlassBottomBar(
                             interactionSource = interaction,
                             indication = null,
                         ) {
-                            when (label) {
-                                "Ctrl" -> onToggleCtrl()
-                                "Alt" -> onToggleAlt()
-                                else -> seq?.let(onKey)
+                            when {
+                                key.modifier && key.label.equals("Ctrl", true) -> onToggleCtrl()
+                                key.modifier && key.label.equals("Alt", true) -> onToggleAlt()
+                                key.tap.isNotEmpty() -> onKey(decodeKeySeq(key.tap))
                             }
+                        }
+                        // 长按宏：clickable 只处理 tap，这里独立监听长按不冲突。
+                        .pointerInput(key) {
+                            detectTapGestures(
+                                onLongPress = {
+                                    if (key.longPress.isNotEmpty()) onKey(decodeKeySeq(key.longPress))
+                                },
+                            )
+                        }
+                        // 横向滑动宏：累计位移超过 40px 触发一次，松手复位。
+                        .pointerInput(key) {
+                            var total = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = { total = 0f },
+                                onHorizontalDrag = { _, amount -> total += amount },
+                                onDragEnd = {
+                                    if ((total > 40f || total < -40f) && key.swipe.isNotEmpty()) {
+                                        onKey(decodeKeySeq(key.swipe))
+                                    }
+                                },
+                            )
                         }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(label, color = if (active) Color.White else GlassTokens.onGlass)
+                    Text(
+                        if (key.longPress.isNotEmpty() || key.swipe.isNotEmpty()) "${key.label}·" else key.label,
+                        color = if (active) Color.White else GlassTokens.onGlass,
+                    )
                 }
             }
         }

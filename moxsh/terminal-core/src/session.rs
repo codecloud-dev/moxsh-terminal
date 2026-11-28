@@ -4,8 +4,11 @@
 //! （字符网格 + 历史）与 [`crate::parser::Parser`]（转义序列状态机）。所有对外操作
 //! 通过 `crate::lib` 的 C-ABI 暴露给 Kotlin/JNI。
 
+use std::fs;
 use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::cast::CastWriter;
 use crate::parser::Parser;
 use crate::pty::Pty;
 use crate::screen::Screen;
@@ -21,6 +24,9 @@ pub struct TerminalSession {
     /// 已收割的子进程退出码（None = 仍在运行或尚未收割）。
     /// 缓存后 [`TerminalSession::poll_exit`] 幂等返回，避免重复 waitpid（ECHILD）。
     reaped_exit: Option<i32>,
+    /// 可选的 asciinema v2 录制器（full3:201：录一段比截图有用）。
+    cast: Option<CastWriter>,
+    cast_path: Option<String>,
 }
 
 impl TerminalSession {
@@ -34,6 +40,8 @@ impl TerminalSession {
             parser: Parser::new(),
             read_buf: [0u8; 65536],
             reaped_exit: None,
+            cast: None,
+            cast_path: None,
         })
     }
 
@@ -45,6 +53,8 @@ impl TerminalSession {
         }
         // 字段级借用互不相交，可同时使用 read_buf 与 screen/parser。
         self.parser.feed(&mut self.screen, &self.read_buf[..n]);
+        // 字段级拆借：避免 &self.read_buf 与 &mut self 整体借用冲突。
+        Self::record_cast_output(&mut self.cast, &self.read_buf[..n]);
         Ok(n)
     }
 
@@ -55,17 +65,67 @@ impl TerminalSession {
             return Ok(0);
         }
         self.parser.feed(&mut self.screen, &buf[..n]);
+        Self::record_cast_output(&mut self.cast, &buf[..n]);
         Ok(n)
     }
 
     pub fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.pty.write(buf)
+        let n = self.pty.write(buf)?;
+        // 只录实际写入的字节（短写场景不虚增输入事件）。
+        Self::record_cast_input(&mut self.cast, &buf[..n]);
+        Ok(n)
     }
 
     pub fn resize(&mut self, cols: u32, rows: u32) -> io::Result<()> {
         self.pty.resize(cols, rows)?;
         self.screen.resize(cols as usize, rows as usize);
+        if let Some(c) = self.cast.as_mut() {
+            c.record_resize(cols as usize, rows as usize);
+        }
         Ok(())
+    }
+
+    // ---- asciinema v2 录制 / 回放 -----------------------------------------
+
+    /// 开始录制到 `path`（父目录须存在）。重复调用会先结束上一段并落盘。
+    pub fn start_cast(&mut self, path: &str) -> io::Result<()> {
+        let _ = self.stop_cast();
+        let mut w = CastWriter::new(self.screen.cols, self.screen.rows);
+        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            w = w.with_timestamp(d.as_secs() as i64);
+        }
+        self.cast = Some(w);
+        self.cast_path = Some(path.to_string());
+        Ok(())
+    }
+
+    /// 结束录制并把 JSONL 写到 start_cast 指定的路径；未录制时为空操作。
+    pub fn stop_cast(&mut self) -> io::Result<()> {
+        if let (Some(w), Some(path)) = (self.cast.take(), self.cast_path.take()) {
+            fs::write(path, w.to_cast())?;
+        }
+        Ok(())
+    }
+
+    pub fn cast_recording(&self) -> bool {
+        self.cast.is_some()
+    }
+
+    /// 回放：把字节喂给当前屏幕（不经 PTY，不影响子进程），供时间轴回放。
+    pub fn inject_output(&mut self, bytes: &[u8]) {
+        self.parser.feed(&mut self.screen, bytes);
+    }
+
+    fn record_cast_output(cast: &mut Option<CastWriter>, bytes: &[u8]) {
+        if let Some(c) = cast.as_mut() {
+            c.record_output(bytes);
+        }
+    }
+
+    fn record_cast_input(cast: &mut Option<CastWriter>, bytes: &[u8]) {
+        if let Some(c) = cast.as_mut() {
+            c.record_input(bytes);
+        }
     }
 
     pub fn rows(&self) -> usize {
@@ -119,6 +179,12 @@ impl TerminalSession {
     /// 核心库不碰系统剪贴板，由上层 Android 侧决定如何处理。
     pub fn take_clipboard(&mut self) -> Option<String> {
         self.parser.clipboard.take()
+    }
+
+    /// OSC 8 超链接命中测试：绝对行号 + 0 基列号 → URI。
+    /// Cell 固定 16 字节不加字段，区间表存在 Screen 侧（full1:750）。
+    pub fn hyperlink_at(&self, abs_row: usize, col: usize) -> Option<&str> {
+        self.screen.hyperlink_at(abs_row, col)
     }
 
     /// 非阻塞轮询子进程退出状态（WNOHANG 收割，绝不挂起调用方）。
@@ -237,5 +303,43 @@ mod tests {
         assert_eq!(s.take_clipboard().as_deref(), Some("aGVsbG8="));
         // 消费语义：第二次为 None
         assert_eq!(s.take_clipboard(), None);
+    }
+
+    /// OSC 8 区间表经 Session 暴露给 UI 命中测试（full1:750）。
+    #[test]
+    fn osc8_hyperlink_reported_via_session() {
+        let mut s = TerminalSession::spawn("/usr/bin/true", 80, 24).expect("spawn true");
+        s.parser.feed(
+            &mut s.screen,
+            b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07",
+        );
+        assert_eq!(s.hyperlink_at(0, 1), Some("https://example.com"));
+        assert_eq!(s.hyperlink_at(0, 10), None);
+    }
+
+    /// PTY 泵 / 输入路径接入 .cast 录制（full3:201）。
+    #[test]
+    fn cast_records_output_and_input_to_file() {
+        let mut s = TerminalSession::spawn("/usr/bin/true", 80, 24).expect("spawn true");
+        let path = std::env::temp_dir().join(format!("moxsh-cast-test-{}.cast", std::process::id()));
+        s.start_cast(path.to_str().unwrap()).expect("start cast");
+        assert!(s.cast_recording());
+        TerminalSession::record_cast_output(&mut s.cast, b"hello from pty");
+        TerminalSession::record_cast_input(&mut s.cast, b"typed command");
+        s.stop_cast().expect("stop cast");
+        assert!(!s.cast_recording());
+        let text = fs::read_to_string(&path).expect("read cast");
+        assert!(text.contains("\"version\":2"), "header: {text}");
+        assert!(text.contains("hello from pty"), "output: {text}");
+        assert!(text.contains("typed command"), "input: {text}");
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 回放注入走 parser/screen，不碰 PTY 子进程。
+    #[test]
+    fn inject_output_updates_screen_without_pty() {
+        let mut s = TerminalSession::spawn("/usr/bin/true", 80, 24).expect("spawn true");
+        s.inject_output(b"\x1b]7;file://localhost/tmp/replay\x07");
+        assert!(s.cwd().contains("/tmp/replay"));
     }
 }

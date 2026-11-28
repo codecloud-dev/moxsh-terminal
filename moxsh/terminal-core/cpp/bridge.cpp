@@ -18,6 +18,11 @@ extern "C" {
     int   moxsh_input_modes(void* sess);
     int   moxsh_cwd(void* sess, char* out, size_t cap);
     int   moxsh_clipboard_take(void* sess, char* out, size_t cap);
+    int   moxsh_hyperlink_at(void* sess, int abs_row, int col, char* out, size_t cap);
+    int   moxsh_cast_start(void* sess, const char* path);
+    int   moxsh_cast_stop(void* sess);
+    int   moxsh_cast_recording(void* sess);
+    int   moxsh_inject_output(void* sess, const uint8_t* buf, size_t len);
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -121,4 +126,47 @@ Java_com_moxsh_core_TerminalCore_nativeCwd(JNIEnv* env, jobject, jlong sess, jby
 extern "C" JNIEXPORT jint JNICALL
 Java_com_moxsh_core_TerminalCore_nativeClipboardTake(JNIEnv* env, jobject, jlong sess, jbyteArray buf) {
     return write_string_getter(env, buf, moxsh_clipboard_take, reinterpret_cast<void*>(sess));
+}
+
+// OSC 8 超链接命中（绝对行 + 0 基列），命中写 URI 到 jbyteArray。
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeHyperlinkAt(JNIEnv* env, jobject,
+                                                   jlong sess, jint absRow, jint col,
+                                                   jbyteArray buf) {
+    jsize cap = env->GetArrayLength(buf);
+    jbyte* p = env->GetByteArrayElements(buf, nullptr);
+    int n = moxsh_hyperlink_at(reinterpret_cast<void*>(sess), absRow, col,
+                               reinterpret_cast<char*>(p), static_cast<size_t>(cap));
+    env->ReleaseByteArrayElements(buf, p, 0);
+    return n;
+}
+
+// asciinema v2 录制 / 回放注入。
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeCastStart(JNIEnv* env, jobject, jlong sess, jstring path) {
+    const char* p = env->GetStringUTFChars(path, nullptr);
+    int n = moxsh_cast_start(reinterpret_cast<void*>(sess), p);
+    env->ReleaseStringUTFChars(path, p);
+    return n;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeCastStop(JNIEnv*, jobject, jlong sess) {
+    return moxsh_cast_stop(reinterpret_cast<void*>(sess));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeCastRecording(JNIEnv*, jobject, jlong sess) {
+    return moxsh_cast_recording(reinterpret_cast<void*>(sess));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeInjectOutput(JNIEnv* env, jobject,
+                                                    jlong sess, jbyteArray buf) {
+    jsize len = env->GetArrayLength(buf);
+    jbyte* p = env->GetByteArrayElements(buf, nullptr);
+    int n = moxsh_inject_output(reinterpret_cast<void*>(sess),
+                                reinterpret_cast<const uint8_t*>(p), static_cast<size_t>(len));
+    env->ReleaseByteArrayElements(buf, p, JNI_ABORT);
+    return n;
 }
