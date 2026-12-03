@@ -747,6 +747,51 @@ unsafe extern "C" fn moxsh_mox_close_impl(handle: *mut moxpkg::MoxPackage) {
 }
 }
 
+/// 离线回放一段 asciinema v2 `.cast` 文本，重建出的 Screen 以不透明句柄返回。
+/// 句柄可复用 `moxsh_copy_cells` 读取屏幕内容；用毕必须 `moxsh_cast_replay_close`。
+/// 返回 0 成功 / -1 参数非法（null / 非法 UTF-8 / 空纹理）。
+///
+/// # Safety
+/// `text` 必须指向合法 NUL 结尾的 UTF-8 字符串；`out_screen` 指向可写指针槽位。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_cast_replay(
+    text: *const c_char,
+    out_screen: *mut *mut crate::screen::Screen,
+) -> c_int {
+    ffi_guard_ex(
+        move || unsafe { moxsh_cast_replay_impl(text, out_screen) },
+        MOXSH_ERR_PANIC,
+    )
+}
+
+unsafe extern "C" fn moxsh_cast_replay_impl(
+    text: *const c_char,
+    out_screen: *mut *mut crate::screen::Screen,
+) -> c_int {
+    unsafe {
+        let Some(text) = read_opt_cstr(text) else { return -1; };
+        if out_screen.is_null() || text.trim().is_empty() { return -1; }
+        let cast = crate::cast::Cast::parse(&text);
+        if cast.events.is_empty() { return -1; }
+        *out_screen = Box::into_raw(Box::new(cast.replay()));
+        0
+    }
+}
+
+/// 释放 `moxsh_cast_replay` 产出的 Screen 句柄。null 为幂等无操作。
+///
+/// # Safety
+/// `screen` 必须是 `moxsh_cast_replay` 产出的有效句柄，且不得重复释放。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_cast_replay_close(screen: *mut crate::screen::Screen) {
+    // SAFETY：契约见 # Safety；调用方保证句柄有效且只释放一次。
+    unsafe {
+        if !screen.is_null() {
+            drop(Box::from_raw(screen));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +810,28 @@ mod tests {
             assert!(moxsh_screen_rows(sess) >= 1);
             assert_eq!(moxsh_screen_cols(sess), 80);
             moxsh_close(sess);
+        }
+    }
+
+    /// 离线 cast 回放 C-ABI：产出的 Screen 句柄可复用 copy_cells 读内容。
+    #[test]
+    fn cast_replay_ffi_returns_readable_screen() {
+        let mut w = crate::cast::CastWriter::new(20, 3);
+        w.record_output(b"hi");
+        let text = CString::new(w.to_cast()).unwrap();
+        unsafe {
+            let mut out: *mut crate::screen::Screen = std::ptr::null_mut();
+            assert_eq!(moxsh_cast_replay(text.as_ptr(), &mut out), 0);
+            assert!(!out.is_null());
+            assert_eq!((*out).cols, 20);
+            moxsh_cast_replay_close(out);
+        }
+        // 空文本必须拒绝，不产出句柄。
+        let empty = CString::new("").unwrap();
+        unsafe {
+            let mut out: *mut crate::screen::Screen = std::ptr::null_mut();
+            assert_eq!(moxsh_cast_replay(empty.as_ptr(), &mut out), -1);
+            assert!(out.is_null());
         }
     }
 

@@ -202,6 +202,37 @@ impl Cast {
         let last = self.events.last().map(|e| e.time).unwrap_or(0.0);
         Duration::from_secs_f64(last.max(0.0))
     }
+
+    /// 离线回放：把录制到的输出/尺寸事件喂给纯逻辑 Screen + Parser，重建最终屏幕。
+    ///
+    /// 与 `TerminalSession` 的在线会话不同，这里不启动 PTY、不读环境变量，
+    /// 因此可在任意平台（含桌面/测试环境）重现 bug 现场：录一段 cast 带回来，
+    /// 直接得到当时的屏幕内容。输入事件不参与屏幕重建（键盘不改变显示）。
+    /// 尺寸/宽高做上限保护，避免恶意 cast 声明超大网格导致 OOM。
+    pub fn replay(&self) -> crate::screen::Screen {
+        const MAX_DIM: usize = 500;
+        let cols = if self.width == 0 || self.width > MAX_DIM { 80 } else { self.width };
+        let rows = if self.height == 0 || self.height > MAX_DIM { 24 } else { self.height };
+        let mut screen = crate::screen::Screen::new(cols, rows, 2000);
+        let mut parser = crate::parser::Parser::new();
+        for ev in &self.events {
+            match ev.kind {
+                CastEventKind::Output => {
+                    // parse_event 已用 unquote_json 解码，data 里是真实控制字符。
+                    parser.feed(&mut screen, ev.data.as_bytes());
+                }
+                CastEventKind::Resize => {
+                    if let Some((w, h)) = parse_resize(&ev.data) {
+                        if w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM {
+                            screen.resize(w, h);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        screen
+    }
 }
 
 // ---------- 极简 JSON 助手（够 .cast 用，零依赖） ----------
@@ -273,6 +304,12 @@ fn parse_event(s: &str) -> Option<CastEvent> {
 }
 
 /// 按分隔符切分，忽略引号/转义内的分隔符。
+/// 解析 resize 事件的 "WxH" 载荷；非法格式返回 None。
+fn parse_resize(s: &str) -> Option<(usize, usize)> {
+    let (w, h) = s.split_once('x')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
 fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
@@ -408,6 +445,44 @@ mod tests {
         };
         assert_eq!(cast.events_until(0.6).count(), 2);
         assert!((cast.duration().as_secs_f64() - 1.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn replay_rebuilds_screen_without_pty() {
+        // 重大升级验证：cast 离线回放输出事件到 Screen，不依赖 PTY 进程。
+        // 用 CastWriter 录一段含换行的输出，再把生成的 cast 解析回放，
+        // 断言最终屏幕首行文本与录制时一致。
+        let mut w = CastWriter::new(20, 4);
+        w.record_output(b"hello\r\nworld");
+        let text = w.to_cast();
+        let cast = Cast::parse(&text);
+        let screen = cast.replay();
+        assert_eq!(screen.cols, 20);
+        assert_eq!(screen.rows, 4);
+        let row0: String = (0..20)
+            .map(|c| char::from_u32(screen.cell_at(0, c).code).unwrap_or(' '))
+            .collect();
+        let row1: String = (0..20)
+            .map(|c| char::from_u32(screen.cell_at(1, c).code).unwrap_or(' '))
+            .collect();
+        assert!(row0.starts_with("hello"), "row0={:?}", row0);
+        assert!(row1.starts_with("world"), "row1={:?}", row1);
+    }
+
+    #[test]
+    fn replay_honors_resize_event() {
+        let cast = Cast {
+            width: 10,
+            height: 2,
+            timestamp: None,
+            events: vec![CastEvent {
+                time: 0.0,
+                kind: CastEventKind::Resize,
+                data: "40x12".into(),
+            }],
+        };
+        let screen = cast.replay();
+        assert_eq!((screen.cols, screen.rows), (40, 12));
     }
 
     #[test]

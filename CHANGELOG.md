@@ -54,6 +54,13 @@
 - 完整 Android 构建 `gradle --no-daemon compileDebugKotlin --offline`：**BUILD SUCCESSFUL（EXIT=0，183 tasks）**，全部 Kotlin 改动真机编译链通过（含新增 Ctrl-R 面板与本地历史）。
 - JNI 桥接 `bridge.cpp` 以 g++ `-fsyntax-only` 验证新增 3 个 C-ABI 转发：**EXIT=0**。
 
+## [1.1.0] - 2026-12-03
+
+### 新增（重大升级）
+
+- **离线 cast 屏幕回放**：`Cast::replay()` 把 asciinema v2 `.cast` 的输出/尺寸事件喂给纯逻辑 Screen + Parser，不启动 PTY、不依赖 Android 环境即可重建当时的屏幕——bug 现场录一段带回来就能离线重现。配套 C-ABI `moxsh_cast_replay` / `moxsh_cast_replay_close`，产出的 Screen 句柄复用现有 `moxsh_copy_cells` 读取。`width/height` 做上限保护，恶意 cast 不会撑爆内存。
+- 版本对齐：Rust 内核 1.1.0、Android versionName 1.1.0 / versionCode 67。测试 96 通过、clippy 全绿。
+
 ## [1.0.3] - 2026-11-21
 
 ### 修复
