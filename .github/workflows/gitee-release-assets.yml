@@ -54,38 +54,59 @@ jobs:
         run: |
           set -u
           API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases"
-          rid=""
-          for page in 1 2 3; do
-            curl -sS --connect-timeout 10 --max-time 30 -o /tmp/grel.json \
-              -H "Authorization: token ${GITEE_TOKEN}" "${API}?per_page=100&page=${page}" || break
-            rid=$(python3 -c 'import json,sys
+          find_rid() {
+            # 查找指定 tag 的 Gitee Release id；找不到打印空串。
+            local list_file="$1" want="$2"
+            python3 -c 'import json,sys
               d=json.load(open(sys.argv[1])); tag=sys.argv[2]
               rows=d if isinstance(d,list) else []
               for r in rows:
                 if r.get("tag_name")==tag:
-                  print(r.get("id","")); break' /tmp/grel.json "$TAG" 2>/dev/null || true)
+                  print(r.get("id","")); break' "$list_file" "$want" 2>/dev/null || true
+          }
+          rid=""
+          for page in 1 2 3; do
+            code=$(curl -sS --connect-timeout 10 --max-time 30 -o /tmp/grel.json -w '%{http_code}' \
+              -H "Authorization: token ${GITEE_TOKEN}" "${API}?per_page=100&page=${page}" || echo 000)
+            echo "查询 Release 列表 page=${page} HTTP=${code}"
+            if [ "$code" = "429" ] || [ "${code#5}" != "$code" ]; then sleep 20; continue; fi
+            [ "$code" = "200" ] || break
+            rid=$(find_rid /tmp/grel.json "$TAG")
             [ -n "$rid" ] && break
             n=$(python3 -c 'import json; d=json.load(open("/tmp/grel.json")); print(len(d) if isinstance(d,list) else 0)' 2>/dev/null || echo 0)
             [ "$n" -lt 100 ] && break
           done
+          echo "匹配到的 Gitee Release id=${rid:-未找到}"
           if [ -n "$rid" ]; then
             echo "rid=${rid}" >> "$GITHUB_OUTPUT"
-            echo "找到 Gitee Release id=${rid}"
           else
             rname=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json name -q .name 2>/dev/null || echo "$TAG")
             rbody=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null || echo "")
             rpre=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease 2>/dev/null || echo false)
+            rcommit=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish -q .targetCommitish 2>/dev/null || echo "")
+            [ -n "$rcommit" ] || rcommit=main
             code=$(curl -sS -o /tmp/gcreate.json -w '%{http_code}' -X POST \
               --connect-timeout 10 --max-time 60 \
               -H "Authorization: token ${GITEE_TOKEN}" \
               --data-urlencode "tag_name=${TAG}" \
               --data-urlencode "name=${rname}" \
               --data-urlencode "body=${rbody}" \
+              --data-urlencode "target_commitish=${rcommit}" \
               --data-urlencode "draft=false" \
               --data-urlencode "prerelease=${rpre}" \
               "${API}" 2>/dev/null || echo 000)
             echo "创建 Gitee Release HTTP=${code}"
             rid=$(python3 -c 'import json; d=json.load(open("/tmp/gcreate.json")); print(d.get("id",""))' 2>/dev/null || true)
+            if [ -z "$rid" ]; then
+              # 列表查询可能因限流漏判导致重复创建；回退再查一次。
+              echo "创建未返回 id，回退重新查询 Release 列表"
+              for page in 1 2 3; do
+                curl -sS --connect-timeout 10 --max-time 30 -o /tmp/grel2.json \
+                  -H "Authorization: token ${GITEE_TOKEN}" "${API}?per_page=100&page=${page}" || break
+                rid=$(find_rid /tmp/grel2.json "$TAG")
+                [ -n "$rid" ] && break
+              done
+            fi
             if [ -z "$rid" ]; then
               echo "::error::Gitee Release 创建失败"
               cat /tmp/gcreate.json
