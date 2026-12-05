@@ -1,0 +1,148 @@
+name: Release 资产镜像到 Gitee（单向）
+# GitHub 为唯一主源；Gitee 只做只读镜像。
+# Release 资产下载域名在部分网络不可达，故由 CI runner 下载 GitHub Release 资产，
+# 再通过 Gitee API 上传到对应 Release，不在本地搬运大文件。
+# tag 对应的 Gitee Release 不存在时自动创建，存在则按名称与大小增量补齐。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要镜像的 GitHub Release tag（如 terminal-latest）'
+        required: true
+        type: string
+  release:
+    types: [published, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitee-release-assets-${{ github.repository }}-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  mirror-assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+      GITEE_OWNER: codecloud-dev
+      GITEE_REPO: moxsh-terminal
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: 校验参数与凭据
+        run: |
+          set -u
+          if [ -z "$TAG" ]; then echo "::error::未指定 tag"; exit 1; fi
+          if [ -z "$GITEE_TOKEN" ]; then echo "::error::未配置 GITEE_TOKEN"; exit 1; fi
+          code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 30 \
+            -H "Authorization: token ${GITEE_TOKEN}" "https://gitee.com/api/v5/user" 2>/dev/null || echo 000)"
+          echo "镜像凭据自检 HTTP=${code}"
+          [ "$code" = "200" ] || { echo "::error::镜像凭据无效"; exit 1; }
+
+      - name: 从 GitHub Release 下载全部资产
+        timeout-minutes: 30
+        run: |
+          mkdir -p dist && cd dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*' --clobber
+          ls -lh
+          echo "下载资产数: $(find . -maxdepth 1 -type f | wc -l)"
+
+      - name: 确保 Gitee Release 存在（按 tag 查找，缺失则创建）
+        id: rel
+        run: |
+          set -u
+          API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases"
+          rid=""
+          for page in 1 2 3; do
+            curl -sS --connect-timeout 10 --max-time 30 -o /tmp/grel.json \
+              -H "Authorization: token ${GITEE_TOKEN}" "${API}?per_page=100&page=${page}" || break
+            rid=$(python3 -c 'import json,sys
+              d=json.load(open(sys.argv[1])); tag=sys.argv[2]
+              rows=d if isinstance(d,list) else []
+              for r in rows:
+                if r.get("tag_name")==tag:
+                  print(r.get("id","")); break' /tmp/grel.json "$TAG" 2>/dev/null || true)
+            [ -n "$rid" ] && break
+            n=$(python3 -c 'import json; d=json.load(open("/tmp/grel.json")); print(len(d) if isinstance(d,list) else 0)' 2>/dev/null || echo 0)
+            [ "$n" -lt 100 ] && break
+          done
+          if [ -n "$rid" ]; then
+            echo "rid=${rid}" >> "$GITHUB_OUTPUT"
+            echo "找到 Gitee Release id=${rid}"
+          else
+            rname=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json name -q .name 2>/dev/null || echo "$TAG")
+            rbody=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null || echo "")
+            rpre=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease 2>/dev/null || echo false)
+            code=$(curl -sS -o /tmp/gcreate.json -w '%{http_code}' -X POST \
+              --connect-timeout 10 --max-time 60 \
+              -H "Authorization: token ${GITEE_TOKEN}" \
+              --data-urlencode "tag_name=${TAG}" \
+              --data-urlencode "name=${rname}" \
+              --data-urlencode "body=${rbody}" \
+              --data-urlencode "draft=false" \
+              --data-urlencode "prerelease=${rpre}" \
+              "${API}" 2>/dev/null || echo 000)
+            echo "创建 Gitee Release HTTP=${code}"
+            rid=$(python3 -c 'import json; d=json.load(open("/tmp/gcreate.json")); print(d.get("id",""))' 2>/dev/null || true)
+            if [ -z "$rid" ]; then
+              echo "::error::Gitee Release 创建失败"
+              cat /tmp/gcreate.json
+              exit 1
+            fi
+            echo "rid=${rid}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 上传资产到 Gitee Release（增量 + 有限重试）
+        timeout-minutes: 90
+        env:
+          RID: ${{ steps.rel.outputs.rid }}
+        run: |
+          set -u
+          API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${RID}/attach_files"
+          cd dist
+          : > /tmp/gassets.tsv
+          for page in 1 2 3; do
+            curl -sS --connect-timeout 10 --max-time 30 -o /tmp/glist.json \
+              -H "Authorization: token ${GITEE_TOKEN}" "${API}?per_page=100&page=${page}" || break
+            python3 -c 'import json,sys
+              d=json.load(open(sys.argv[1])); rows=d if isinstance(d,list) else []
+              print("\n".join("%s\t%s\t%s" % (a.get("name",""), a.get("id",""), a.get("size","")) for a in rows if isinstance(a,dict)))' \
+              /tmp/glist.json >> /tmp/gassets.tsv 2>/dev/null || true
+            n=$(python3 -c 'import json; d=json.load(open("/tmp/glist.json")); print(len(d) if isinstance(d,list) else 0)' 2>/dev/null || echo 0)
+            [ "$n" -lt 100 ] && break
+          done
+          existing="$(cut -f1 /tmp/gassets.tsv)"
+          has() { printf '%s\n' "$existing" | grep -Fxq "$1"; }
+          ok=0; fail=0
+          for f in *; do
+            [ -f "$f" ] || continue
+            case "$f" in *.zip|*.tar.gz) continue;; esac
+            fsz=$(stat -c%s "$f")
+            if has "$f"; then
+              gsz=$(awk -F'\t' -v n="$f" '$1==n {print $3; exit}' /tmp/gassets.tsv)
+              if [ "$gsz" = "$fsz" ]; then echo "SKIP 已存在且大小一致: $f"; continue; fi
+              echo "WARN 远端资产大小不一致，重新上传: $f (local=$fsz remote=$gsz)"
+            fi
+            code=""
+            for attempt in 1 2 3; do
+              code="$(curl -sS -o /tmp/g.json -w '%{http_code}' -X POST \
+                --connect-timeout 10 --max-time 420 \
+                -H "Authorization: token ${GITEE_TOKEN}" \
+                "${API}" -F "file=@${f}" 2>/dev/null)" || code=000
+              if [ "$code" = "200" ] || [ "$code" = "201" ]; then break; fi
+              if [ "$code" = "401" ] || [ "$code" = "403" ]; then
+                echo "::error::上传 ${f} 返回 HTTP ${code}：无附件上传权限"; exit 1
+              fi
+              echo "RETRY ${f} 第 ${attempt} 次 HTTP=${code}"
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 10))
+            done
+            if [ "$code" = "200" ] || [ "$code" = "201" ]; then
+              echo "OK 上传成功: $f (${fsz} bytes)"; ok=$((ok+1))
+            else
+              echo "FAIL 上传失败: $f (HTTP ${code})"; fail=$((fail+1))
+            fi
+          done
+          echo "上传结果：${ok} 成功 / ${fail} 失败"
+          [ "$fail" -eq 0 ] || exit 1
