@@ -23,7 +23,7 @@ concurrency:
 jobs:
   mirror-assets:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
@@ -114,7 +114,7 @@ jobs:
           fi
 
       - name: 上传资产到 Gitee Release（增量 + 有限重试）
-        timeout-minutes: 90
+        timeout-minutes: 170
         env:
           RID: ${{ steps.rel.outputs.rid }}
         run: |
@@ -135,8 +135,9 @@ jobs:
           existing="$(cut -f1 /tmp/gassets.tsv)"
           has() { printf '%s\n' "$existing" | grep -Fxq "$1"; }
           ok=0; fail=0
-          for f in *; do
-            [ -f "$f" ] || continue
+          # 大文件优先传：Gitee 上行慢，避免小文件占满 job 时间导致大文件没机会。
+          ordered=$(find . -maxdepth 1 -type f -printf '%s\t%f\n' | sort -rn | cut -f2-)
+          for f in $ordered; do
             case "$f" in *.zip|*.tar.gz) continue;; esac
             fsz=$(stat -c%s "$f")
             if has "$f"; then
@@ -144,18 +145,20 @@ jobs:
               if [ "$gsz" = "$fsz" ]; then echo "SKIP 已存在且大小一致: $f"; continue; fi
               echo "WARN 远端资产大小不一致，重新上传: $f (local=$fsz remote=$gsz)"
             fi
+            # 大文件给更长上传窗口；Gitee 上行速率低，小文件 7 分钟足够。
+            if [ "$fsz" -gt 20000000 ]; then limit=1800; else limit=420; fi
             code=""
-            for attempt in 1 2 3; do
+            for attempt in 1 2; do
               code="$(curl -sS -o /tmp/g.json -w '%{http_code}' -X POST \
-                --connect-timeout 10 --max-time 420 \
+                --connect-timeout 15 --max-time "$limit" \
                 -H "Authorization: token ${GITEE_TOKEN}" \
                 "${API}" -F "file=@${f}" 2>/dev/null)" || code=000
               if [ "$code" = "200" ] || [ "$code" = "201" ]; then break; fi
               if [ "$code" = "401" ] || [ "$code" = "403" ]; then
                 echo "::error::上传 ${f} 返回 HTTP ${code}：无附件上传权限"; exit 1
               fi
-              echo "RETRY ${f} 第 ${attempt} 次 HTTP=${code}"
-              [ "$attempt" -lt 3 ] && sleep $((attempt * 10))
+              echo "RETRY ${f} 第 ${attempt} 次 HTTP=${code} (limit=${limit}s)"
+              [ "$attempt" -lt 2 ] && sleep 10
             done
             if [ "$code" = "200" ] || [ "$code" = "201" ]; then
               echo "OK 上传成功: $f (${fsz} bytes)"; ok=$((ok+1))
