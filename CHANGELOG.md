@@ -15,6 +15,8 @@
 
 ### 新增
 
+- **内核身份可核对（kernel.rs）**：新增 `moxsh-kernel 1.2.0` 身份模块，向 JNI 暴露 `moxsh_kernel_identity`（自研 clean-room 声明，明确"不衍生 Termux terminal-emulator 源码"）与 `moxsh_kernel_has_capability`（11 项能力清单）。澄清边界：终端仿真内核（VT 解析/屏幕/回滚/渲染/PTY）全部自研；Termux 只出现在**用户态 bootstrap rootfs**（磁盘契约兼容）与**插件 Intent 协议**（共享契约、不共享代码），均非终端内核。C-ABI 长度探测/缓冲不足/null 安全共 6 项新测试，全量 102 项通过。
+
 - **OSC 7 / 8 / 133 内核解析**：`parser.rs` 现识别 OSC 7（CWD 通知，写入 `Screen.cwd`）、OSC 8（超链接区间，`Screen` 独立表记录行/列范围与 URI——Cell 固定 16 字节不加字段）、OSC 133（shell 集成：`A`/`B`/`C` 分段标记与 `D` 退出码）。为「点击命令跳到输出开头」、超链接点击、CWD 显示提供数据基础。
 - **SGR 1006 鼠标事件解码**：新增 `MouseEvent` 与 `decode_sgr_mouse()`，把 `ESC [ < Cb;Cx;Cy M/m` 解码为按键 / 坐标 / 修饰键事件（内核侧已就位，App 输入层接线续做）。
 - **asciinema v2 `.cast` 录制 / 回放**：新增零依赖 `cast.rs`——`CastWriter`（输出 / 输入 / resize 事件按时间窗记录）与 `Cast`（解析、`events_until(t)`、`duration()`），为「bug 现场录一段」与教学回放打底。

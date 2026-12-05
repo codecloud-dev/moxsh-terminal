@@ -14,6 +14,8 @@ pub mod arch;
 pub mod cast;
 pub mod compat;
 pub mod crypto;
+/// 内核身份与能力清单（自研 clean-room 声明，JNI 侧可核对）。
+pub mod kernel;
 pub mod ipc;
 pub mod moxpkg;
 pub mod parser;
@@ -792,6 +794,53 @@ pub unsafe extern "C" fn moxsh_cast_replay_close(screen: *mut crate::screen::Scr
     }
 }
 
+// ============ 内核身份 C-ABI（自研 clean-room 声明） ============
+// Kotlin 侧可用 moxsh_kernel_identity 读取内核身份并在设置/诊断页展示，
+// 用 moxsh_kernel_has_capability 核对某能力是否已实现，避免把兼容层误当内核。
+
+/// 把内核身份字符串写入 `out_buf`（NUL 结尾）。返回所需长度（含 NUL）/ 0 缓冲不足 / -1 参数非法。
+///
+/// # Safety
+/// `out_buf` 可为 null 用于探测长度；非 null 时须指向至少 `cap` 字节可写内存。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_kernel_identity(
+    out_buf: *mut c_char,
+    cap: usize,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        let s = kernel::identity();
+        let bytes = s.as_bytes();
+        let need = bytes.len() + 1;
+        if out_buf.is_null() {
+            return need as c_int;
+        }
+        if cap < need {
+            return 0;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
+        *out_buf.add(bytes.len()) = 0;
+        need as c_int
+    })
+}
+
+/// 内核是否实现某能力（1/0）。`name` 必须是 NUL 结尾的 C 字符串。
+///
+/// # Safety
+/// `name` 指向有效 NUL 结尾字符串。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_kernel_has_capability(name: *const c_char) -> c_int {
+    ffi_guard(|| unsafe {
+        if name.is_null() {
+            return 0;
+        }
+        let s = match std::ffi::CStr::from_ptr(name).to_str() {
+            Ok(v) => v,
+            Err(_) => return 0,
+        };
+        if kernel::has_capability(s) { 1 } else { 0 }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -846,6 +895,38 @@ mod tests {
             assert!(moxsh_screen_cols(sess) <= 500);
             assert!(moxsh_screen_rows(sess) <= 200);
             moxsh_close(sess);
+        }
+    }
+
+    /// 内核身份 C-ABI：探测长度 → 分配 → 读出 → 以 NUL 结尾。
+    #[test]
+    fn kernel_identity_ffi_roundtrip() {
+        unsafe {
+            let need = moxsh_kernel_identity(std::ptr::null_mut(), 0);
+            assert!(need > 1, "探测长度应 > 1，实际 {need}");
+            let mut buf = vec![0u8; need as usize];
+            let n = moxsh_kernel_identity(buf.as_mut_ptr() as *mut c_char, buf.len());
+            assert_eq!(n, need);
+            let s = std::ffi::CStr::from_ptr(buf.as_ptr() as *const c_char)
+                .to_str()
+                .unwrap();
+            assert!(s.contains("moxsh-clean-room"), "身份应声明自研: {s}");
+            assert!(s.contains("no termux terminal-emulator code"), "应声明不衍生 Termux 终端内核: {s}");
+            // 缓冲不足返回 0，不越界写。
+            let mut small = vec![0u8; 4];
+            assert_eq!(moxsh_kernel_identity(small.as_mut_ptr() as *mut c_char, small.len()), 0);
+        }
+    }
+
+    /// 能力查询 C-ABI：已实现返回 1、未知返回 0、null 安全。
+    #[test]
+    fn kernel_capability_ffi() {
+        let vt = CString::new("vt100-ansi-xterm").unwrap();
+        let bogus = CString::new("not-a-capability").unwrap();
+        unsafe {
+            assert_eq!(moxsh_kernel_has_capability(vt.as_ptr()), 1);
+            assert_eq!(moxsh_kernel_has_capability(bogus.as_ptr()), 0);
+            assert_eq!(moxsh_kernel_has_capability(std::ptr::null()), 0);
         }
     }
 }
