@@ -1,4 +1,6 @@
 > **🌐 主仓库在 GitHub** — [`codecloud-dev/moxsh-terminal`](https://mox-site.pages.dev/go?r=moxsh-terminal) 是唯一主源：Issue、Pull Request、功能讨论请统一提交到 GitHub。[Gitee 镜像](https://gitee.com/codecloud-dev/moxsh-terminal) 仅供国内高速只读访问，每小时从 GitHub 自动同步。
+>
+> **下载说明**：Gitee 单附件上限 100MB，超过该大小的 APK 只在 [GitHub Release](https://github.com/codecloud-dev/moxsh-terminal/releases) 提供，Gitee 镜像不含该安装包；其余小文件附件正常镜像。
 
 <p align="center">
   <img src="assets/logo.svg" width="128" alt="moxsh 液态玻璃标志">
