@@ -140,6 +140,10 @@ jobs:
           for f in $ordered; do
             case "$f" in *.zip|*.tar.gz) continue;; esac
             fsz=$(stat -c%s "$f")
+            # Gitee 单附件上限 100MB（GVP 200MB），超限文件跳过并在日志标注，避免白等超时。
+            if [ "$fsz" -gt 104857600 ]; then
+              echo "SKIP 超过 Gitee 单附件 100MB 上限: $f ($(stat -c%s "$f") bytes)"; continue
+            fi
             if has "$f"; then
               gsz=$(awk -F'\t' -v n="$f" '$1==n {print $3; exit}' /tmp/gassets.tsv)
               if [ "$gsz" = "$fsz" ]; then echo "SKIP 已存在且大小一致: $f"; continue; fi
