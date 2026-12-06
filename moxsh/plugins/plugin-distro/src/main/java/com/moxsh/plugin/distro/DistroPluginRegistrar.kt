@@ -14,11 +14,12 @@ import com.moxsh.plugin.core.PluginHost
  */
 object DistroPluginRegistrar {
 
-    /** 把发行版管理器 / 图形包管理器 / 资源监控 / 小白向导注册进宿主。 */
+    /** 把发行版管理器 / 图形包管理器 / 资源监控 / 小白向导 / 容器画面注册进宿主。 */
     fun registerAll(host: PluginHost) {
         DistroManagerPluginContract.register(host)
         PackageManagerPluginContract.register(host)
         ResourceMonitorPluginContract.register(host)
         OnboardingWizardPluginContract.register(host)
+        ContainerDisplayPluginContract.register(host)
     }
 }
