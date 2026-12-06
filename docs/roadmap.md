@@ -29,6 +29,7 @@ M6 锁定首个可安装 APK 后，M7 聚焦**性能与生态深化**——把�
 - **MoX 全家桶 npm 包发布**：`@codecloud-dev/agent-core`（TS 通用内核 / SDK）与 `@codecloud-dev/moxwebgpu`（WebGPU / 渲染）已发布到 `@codecloud-dev` 组织；对应仓库在 README「大版本进度」表中的状态已同步更新为「已发布」。
 - **官网 mox-site 安全加固**：全站响应统一补齐安全响应头；Functions 路由此前漏头的路径已修复并上线。
 - **依赖体检与文档合规推进中**：MoX 全家桶各仓库正在开展依赖体检（含破坏性依赖变更守门）与文档合规核查，进行中，未承诺完成时间。
+- **本地推理后端 mox-llm-studio 建仓**：新仓库 [`mox-llm-studio`](https://github.com/codecloud-dev/mox-llm-studio) 已建立，做通用本地大模型工作台（llama.cpp / MLC / ONNX 多引擎 + 推理时特调，不改权重），提供 OpenAI 兼容端点；`AiProvider.Local`（`http://127.0.0.1:8080/v1`）由此有了配套后端。核心零依赖、28 单测、通用 CLI `moxllm` 已落地；GUI 与启动器接入进行中。
 
 > 以上为事实记录，未发布的功能不在此处承诺。M7 及更远期方向仍按「规划中 / 待定」处理。
 

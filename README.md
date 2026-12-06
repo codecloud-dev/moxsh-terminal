@@ -99,12 +99,15 @@ moxsh 是 MoX 工具系列的第一块拼图。本仓库随全家桶一起升到
 | **mox-site**      | 官方门户（静态站）     | ✅ 已发布          |
 | **moxsh-terminal**| Android 终端（本仓库） | ✅ 已发布          |
 | **moxsh-suite**   | 全家桶 monorepo      | ⏳ 子模块收尾        |
+| **mox-llm-studio**| 本地大模型推理工作台   | 🆕 已建仓（核心/CLI 已落地，GUI 进行中） |
 
 > MoX 全家桶的 TS/JS 包（如 `@codecloud-dev/agent-core`、`@codecloud-dev/moxwebgpu`）已发布到 npm 的 `@codecloud-dev` 组织。
 >
 > moxbox / moxcode 仍属「规划中 · 待定」，本次大版本不做，留作后续空间。
 >
-> 本次 1.0.0 重点是**门面统一与里程碑**：应用图标换上与门户一致的 moxsh「M」品牌字形、版本号升 1.0.0；性能打磨（120Hz 渲染 / glyph atlas / NEON 向量化）、AI 端侧（llama.cpp）、.mox 生态等方向在 [docs/roadmap.md](docs/roadmap.md) 中显式记为「规划中 / 待定」，作为下一迭代空间，不在本次一次性做绝。
+> 本次 1.0.0 重点是**门面统一与里程碑**：应用图标换上与门户一致的 moxsh「M」品牌字形、版本号升 1.0.0；性能打磨（120Hz 渲染 / glyph atlas / NEON 向量化）、.mox 生态等方向在 [docs/roadmap.md](docs/roadmap.md) 中显式记为「规划中 / 待定」，作为下一迭代空间，不在本次一次性做绝。
+>
+> AI 端侧已有配套后端：[mox-llm-studio](https://github.com/codecloud-dev/mox-llm-studio)（通用本地大模型工作台，llama.cpp 多引擎 + 推理时特调）已建仓，终端 `AiProvider.Local` 填其端点即可离线用。
 
 ---
 

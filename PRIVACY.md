@@ -53,7 +53,7 @@
 
 ### 2.3 AI 助手（`plugins/plugin-ai/.../AiClient.kt`）
 
-- 服务商由**你自己选择**：`OpenAICompatible`（自填 baseUrl/Key/模型）、`DeepSeek`、`Zhipu`（智谱 `glm-4-flash`）、`Qwen`（通义千问）、`Moonshot`（Kimi）、`Local`（`http://127.0.0.1:8080/v1`，M7 规划中，端侧 llama.cpp）。
+- 服务商由**你自己选择**：`OpenAICompatible`（自填 baseUrl/Key/模型）、`DeepSeek`、`Zhipu`（智谱 `glm-4-flash`）、`Qwen`（通义千问）、`Moonshot`（Kimi）、`Local`（`http://127.0.0.1:8080/v1`，本地 OpenAI 兼容端点，无需 Key）。本地端点可由配套的开源项目 [mox-llm-studio](https://github.com/codecloud-dev/mox-llm-studio) 在本机拉起（该项目为通用推理工作台，独立于本 App）；你也可以填任何自建的本地兼容端点。本地模式下对话只在本机与本地端点之间流转，**不经过任何外部服务商**。
 - 每次对话，App 把**完整对话历史**（`role: system/user/assistant/tool` 的 `content`、工具调用与工具结果）、`model`、`temperature`、`tools` 以 OpenAI 兼容 `POST /chat/completions`（`stream:true`，SSE）**直接发往你选的端点**。
 - 请求头：`Authorization: Bearer <你的 apiKey>`、`User-Agent: moxsh-ai/1.0`。**AI 请求不经过 codecloud-dev 的任何服务器**；对话内容由你选择的服务商按其条款处理。
 - **本地存储**：`moxsh_ai_config` 的 SharedPreferences 明文只存 `provider` / `base_url` / `model` / `temperature`；`apiKey` 经 **AndroidKeyStore 的 AES-256-GCM 密钥**加密后以 `api_key_enc` 落盘（GCM 随机 IV + 密文 Base64）。密钥材料不出安全硬件，**应用卸载即销毁**，换机/损坏时解密结果为空串。
