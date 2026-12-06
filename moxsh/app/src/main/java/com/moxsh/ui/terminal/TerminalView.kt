@@ -1,15 +1,24 @@
 package com.moxsh.ui.terminal
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.net.Uri
+import android.util.Base64
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -20,6 +29,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.nativeCanvas
@@ -151,6 +162,36 @@ internal fun drainMouseEventsForApp(sessionId: Long): List<TerminalCore.MouseEve
     return drained
 }
 
+/**
+ * 取走内核从 OSC 52 请求捕获的剪贴板内容（`52;c;<base64>` 的 base64 原文），
+ * 解码后写入系统剪贴板——这是该通路在 App 侧的真实消费点。
+ *
+ * 内核只负责解析并入单槽、`take` 后清空；与鼠标上报同层处理，每帧 drain 一次，
+ * 避免新内容被旧内容覆盖。解码失败 / 无系统服务一律静默忽略，不影响输入主路径。
+ *
+ * @return 是否确实写入了系统剪贴板。
+ */
+internal fun drainClipboardForApp(sessionId: Long, context: Context): Boolean {
+    if (sessionId <= 0L) return false
+    val payload = ExecutionEngine.takeClipboard(sessionId) ?: return false
+    val text = runCatching {
+        String(Base64.decode(payload, Base64.NO_WRAP), Charsets.UTF_8)
+    }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return false
+    val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        ?: return false
+    manager.setPrimaryClip(ClipData.newPlainText("moxsh-osc52", text))
+    return true
+}
+
+/** OSC 133 标记的可读标签（A/B/C/D 语义见 session.rs::mark_shell）。 */
+private fun shellMarkLabel(kind: Char): String = when (kind) {
+    'A' -> "提示符"
+    'B' -> "命令开始"
+    'C' -> "输出开始"
+    'D' -> "命令完成"
+    else -> "标记 $kind"
+}
+
 /** App 侧消费鼠标上报后的状态：最后已知坐标，供 UI 光标反馈使用。 */
 internal data class AppMouseState(val col: Int, val row: Int)
 
@@ -228,6 +269,10 @@ fun TerminalScreen(
     // Ctrl-R 历史面板（打开时冻结终端输入，选中命令回填 PTY）。
     var historyOpen by remember { mutableStateOf(false) }
 
+    // OSC 133 分段标记：按帧读取内核累计的标记，供「点标记跳到对应绝对行」导航。
+    var shellMarks by remember { mutableStateOf(emptyList<TerminalCore.ShellMark>()) }
+    var markNavOpen by remember { mutableStateOf(false) }
+
     // 等宽 Paint：cell 尺寸由真实字形 advance/fontSpacing 测量，保证 cols/rows 与绘制一致
     val paint = remember(fontSizePx) {
         Paint().apply {
@@ -250,6 +295,18 @@ fun TerminalScreen(
         if (sessionId > 0L && cols > 0 && rows > 0) {
             ExecutionEngine.resize(sessionId, cols, rows)
         }
+    }
+
+    // OSC 52 剪贴板 / OSC 133 标记：App 侧消费点（与鼠标 drain 同层）。
+    LaunchedEffect(sessionId, tick) {
+        if (sessionId <= 0L) return@LaunchedEffect
+        drainClipboardForApp(sessionId, ctx)
+    }
+    // shell 标记是随会话增长的累计数组；每帧拉全量会在主线程产生 N+1 次 JNI 调用，
+    // 按 15 帧（约 120ms）节流一次，导航面板响应仍足够快。
+    LaunchedEffect(sessionId, tick / 15L) {
+        if (sessionId <= 0L) return@LaunchedEffect
+        shellMarks = ExecutionEngine.shellMarks(sessionId)
     }
 
     // 回滚偏移：0 = 贴底（跟随最新输出），>0 = 回看历史（历史冻结视口）
@@ -449,6 +506,50 @@ fun TerminalScreen(
                             "\uFFFD"
                         }
                         drawIntoCanvas { it.nativeCanvas.drawText(text, c * cellW, rowTop + baseline, paint) }
+                    }
+                }
+            }
+
+            // OSC 133 分段导航：右上角轻量入口，列出最近标记，点击跳到对应绝对行。
+            if (shellMarks.isNotEmpty()) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .background(Color(0x99000000), RoundedCornerShape(8.dp))
+                        .clickable { markNavOpen = !markNavOpen }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = "⌘ ${shellMarks.size} · ${shellMarkLabel(shellMarks.last().kind)}",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                    )
+                }
+                if (markNavOpen) {
+                    val total = ExecutionEngine.totalRows(sessionId)
+                    val maxOff = (total - rows).coerceAtLeast(0)
+                    Column(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 40.dp, end = 8.dp)
+                            .background(Color(0xE6000000), RoundedCornerShape(8.dp))
+                            .padding(4.dp),
+                    ) {
+                        shellMarks.takeLast(30).asReversed().forEach { mark ->
+                            val exit = mark.exitCode?.let { " · exit $it" } ?: ""
+                            Text(
+                                text = "${shellMarkLabel(mark.kind)} · 行 ${mark.row + 1}$exit",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clickable {
+                                        scrollOffset = (total - rows - mark.row).coerceIn(0, maxOff)
+                                        markNavOpen = false
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
+                        }
                     }
                 }
             }

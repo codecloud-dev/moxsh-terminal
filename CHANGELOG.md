@@ -19,15 +19,13 @@
 - **OSC 7 / 8 / 133 内核解析**：`parser.rs` 现识别 OSC 7（CWD 通知，写入 `Screen.cwd`）、OSC 8（超链接区间，`Screen` 独立表记录行/列范围与 URI——Cell 固定 16 字节不加字段）、OSC 133（shell 集成：`A`/`B`/`C` 分段标记与 `D` 退出码）。为「点击命令跳到输出开头」、超链接点击、CWD 显示提供数据基础。
 - **SGR 1006 鼠标事件解码**：新增 `MouseEvent` 与 `decode_sgr_mouse()`，把 `ESC [ < Cb;Cx;Cy M/m` 解码为按键 / 坐标 / 修饰键事件（内核侧已就位，App 输入层接线续做）。
 - **asciinema v2 `.cast` 录制 / 回放**：新增零依赖 `cast.rs`——`CastWriter`（输出 / 输入 / resize 事件按时间窗记录）与 `Cast`（解析、`events_until(t)`、`duration()`），为「bug 现场录一段」与教学回放打底。
-- **一键诊断反馈包**：新增 `BugReport.kt`，本地生成可粘贴的 issue 文本（应用版本 / 架构 / Android 版本 / 最后 200 行输出 / 相关配置 / 仓库入口），默认对 token / 邮箱 / 中国大陆手机号脱敏，全程不联网、不上传，隐私可控。
 - **离线知识包（APK 内置 RAG 语料）**：新增 `OfflineKnowledge.kt`（plugin-ai），把 tldr 命令速查 / 常见报错解码 / MoX 用法共 12 条内嵌为零依赖语料，提供 `search(query, limit, category)` 打分检索与 `asRetrievalContext()`；`SkillRegistry.augmentWithOfflineKnowledge()` 按用户本轮输入检索并附到 system prompt——**无网也能答、同一份语料省 AI token**。命中才追加、无命中零开销。
 - **AI 请求级取消（AbortSignal）**：`OpenAiCompatTransport` 新增 `isCancelled` 探针，`AgentExecutor.cancel()` + 输入栏「■ 停止」按钮可随时中断 SSE 流、退避等待与工具循环；`isGenerating` 供 UI 态。默认参数不变，旧调用零回归。
 - **内核状态上报 UI（OSC / 鼠标，full1:747/750）**：新增 3 组 C-ABI（`moxsh_input_modes` / `moxsh_cwd` / `moxsh_clipboard_take`）经 JNI 桥接 → `TerminalCore` → `ExecutionEngine` 逐层暴露。
   - **鼠标事件真正可用**：`TerminalView` 在程序开启 `?1000` 时把点按按 SGR 1006 编码（`ESC[<Cb;Cx;Cy M/m`，含 Ctrl/Alt/Shift 修饰位）发回 PTY，关闭时维持抓焦点拉键盘——解「识别了鼠标开关但事件全丢」。
   - **括号粘贴**：`ExecutionEngine.paste()` 在 `?2004` 开启时自动用 `ESC[200~…ESC[201~` 包裹，避免 vim 把粘贴误判为快捷键。
-  - **OSC 7 CWD / OSC 52 剪贴板**：内核解析结果可被 UI 读取（剪贴板取后清空，消费语义）。
+  - **OSC 7 CWD / OSC 52 剪贴板**：内核解析结果可被 UI 读取；OSC 52 现由 `TerminalView` 按帧 drain、base64 解码后写入系统剪贴板（取后清空，消费语义）。
 - **Ctrl-R 命令历史模糊搜索（full1:760）**：新增 `FuzzyHistory.kt`（子序列匹配 + 连续/词首/前缀/完全相等评分，返回高亮下标）与 `HistorySearchSheet.kt`——ExtraKeys 的 Ctrl+R 与物理键盘 Ctrl+R 都能唤起，空查询显示最近命令，↑↓ 选择、Enter 直接回填 PTY 执行、Esc 关闭，命中字符高亮。配套 `CommandHistoryStore` 新增与云同步无关的本地历史（filesDir/command_history.jsonl，上限 1000 条），解决「只在开着云同步时才有历史」的断点。
-- **Termux 一键迁移（full3:204）**：新增 `TermuxImporter.kt`，只读扫描旧 `~/.termux/colors.properties`、`termux.properties` 与 `$PREFIX/var/lib/dpkg/status`（回退 `installed-packages.txt`），生成可预览的 `ImportPlan`；`apply()` 把配色/行为项/包清单写入 MoX 环境，不支持的键明确提示而非静默丢弃，包清单只导名字、不自动 apt install。
 - **OSC 8 超链接点击（full1:750/839）**：新增 `moxsh_hyperlink_at` C-ABI → JNI → `ExecutionEngine.hyperlinkAt`，点击终端里的 OSC 8 链接直接走系统浏览器；只放行 `http/https/mailto/tel`，避免终端输出诱导打开 `file:` 等敏感协议。优先于鼠标模式命中。
 - **会话标签页 + 水平/垂直分屏（full1:759）**：顶栏下方新增会话标签条（切换／新建／分屏／横纵切换）；分屏同时渲染两个独立 PTY 会话，点 pane 标题切换活动窗，关闭会话时自动收敛 pane。复用现有 `frameTick` 重绘与多会话泵，不动内核。
 - **扩展键位行 + 长按/横滑宏（full3:203）**：`ExtraKey` 支持「点按 / 长按 / 横滑」三段序列与修饰键模式，`ExtraKeysPrefs` 本地持久化；标签栏 ⌨ 打开编辑器可逐键改序列（`\e \t \r \n`），一键恢复默认。内置 `ls` / `git` 两条常用命令宏，超宽键位行可横向滚动。
@@ -41,17 +39,18 @@
 
 ### 修复
 
+- **清理零调用死代码（还债）**：删除 `ProotNative.kt`（7 个 `external fun` 在 `bridge.cpp` / `lib.rs` 均无对应实现，属悬空声明）、`TermuxImporter.kt`、`BugReport.kt`——三者此前被记为「已交付」但全仓零调用；同步修正 `MoxshApplication` / `DistroManagerScreen` 中「委托 JNI / `moxsh_proot_*`」的误导注释，PRoot 实际走 `ProcessBuilder` shell out 到外部 CLI。
+- **OSC 133 shell 标记真正接线**：`TerminalView` 按 tick 节流读取 `ExecutionEngine.shellMarks` 并提供分段导航入口，点击标记跳到对应绝对行；此前只有内核解析与 Kotlin wrapper、App 侧无人消费。
 - **DECSC/DECRC 光标保存恢复丢失 SGR**：`save_cursor` / `restore_cursor` 原先只存位置，vim 等应用切回备用屏后颜色 / 粗体错乱。现同时保存 / 恢复前景色、背景色与属性位（回归 `save_restore_cursor_preserves_sgr`）。
 - **AI 无退避重试 / 无 device_idle 超时澄清**：`OpenAiCompatTransport` 新增 `maxRetries`（默认 0 保持旧行为），仅对 429 / 5xx / 网络类做指数退避 + ±20% 抖动（可取消的 `delay`），认证 / 协议错误不重试；`readTimeoutMs` 注释明确即 device_idle（相邻 chunk 间隔）语义。
 
 ### 验证
 
 - `cargo test --lib`：**86 passed / 0 failed**（升级前 79，新增 OSC 鼠标 / DECSC SGR / cast / 输入模式位掩码 / OSC7-CWD+OSC52 剪贴板共 7 项回归）；`cargo clippy --lib -- -D warnings` **EXIT=0**（顺手修掉 `decode_sgr_mouse` 里 `<< 0` 的 identity_op 警告，否则 CI rust-check 会挂）。
-- `BugReport.kt` 以 Kotlin 1.9.25 编译器 + android-35 单文件编译：**EXIT=0，零错误零警告**。
 - `OfflineKnowledge.kt`：**EXIT=0**，16 项检索 / RAG 运行时断言全过；`SkillSystem.augmentWithOfflineKnowledge` 5 项断言全过。
 - `AiClient.kt` 改造后真编译 **EXIT=0**，`AgentTools.kt`（含 shared 桩）真编译 **EXIT=0**，取消 / 退避 4 项运行时断言全过。
 - CI 6 项 Kotlin 静态自检（词法 / Compose 配对 / SDK 边界 / 工具链 / 清单权限 / 密钥扫描）：**全部 EXIT=0**。
-- `FuzzyHistory.kt` 真编译 **EXIT=0**，13 项子序列/评分/排序断言全过；`TermuxImporter.kt` 真编译 **EXIT=0**，15 项解析/分流/回退/落盘断言全过。
+- `FuzzyHistory.kt` 真编译 **EXIT=0**，13 项子序列/评分/排序断言全过。
 - 完整 Android 构建 `gradle --no-daemon compileDebugKotlin --offline`：**BUILD SUCCESSFUL（EXIT=0，183 tasks）**，全部 Kotlin 改动真机编译链通过（含新增 Ctrl-R 面板与本地历史）。
 - JNI 桥接 `bridge.cpp` 以 g++ `-fsyntax-only` 验证新增 3 个 C-ABI 转发：**EXIT=0**。
 

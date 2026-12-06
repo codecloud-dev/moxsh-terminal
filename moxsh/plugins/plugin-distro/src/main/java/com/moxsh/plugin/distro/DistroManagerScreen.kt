@@ -202,8 +202,8 @@ fun DistroManagerScreen(
                             GlassTextField(customSha, "SHA-256（可选）") { customSha = it }
                             Spacer(Modifier.height(10.dp))
                             GlassButton("安装自定义 rootfs") {
-                                // 生产实现：把 url/sha 经 native 下载通道交给 moxsh_proot_install_custom；
-                                // 这里复用 install 流程，id 取 "custom"，进度同样回到底部进度卡。
+                                // 复用 ProotManager 常规 install 流程（shell out 到外部 CLI），
+                                // id 取 "custom"，进度同样回到底部进度卡。
                                 startInstall(
                                     DistroInfo("custom", "自定义", customUrl.text.substringBeforeLast("/"), 0L, false),
                                     installStates, scope,

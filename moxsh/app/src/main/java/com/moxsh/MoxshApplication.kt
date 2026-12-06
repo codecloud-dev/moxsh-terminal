@@ -48,8 +48,8 @@ class MoxshApplication : Application() {
         // 插件宿主装配（D5 体系②）：内置原生玻璃插件注册 + 会话事件桥
         PluginManager.init(this)
 
-        // PRoot 容器管理器初始化（发行版安装/备份/登录命令的 Kotlin 数据层，
-        // 委托 terminal-core ProotNative 的 JNI 实现）
+        // PRoot 容器管理器初始化（发行版安装/删除/登录命令的 Kotlin 数据层，
+        // 实际 shell out 到运行时下载的 moxsh-proot-distro 外部 CLI，不走 JNI）
         ProotManager.init(this)
 
         // 命令捕获：本地历史无条件落盘（Ctrl-R 搜索用），云队列仅「已登录 + 用户开启」时入队；

@@ -149,10 +149,15 @@ jobs:
           set +e
           # 无签名密钥的 PR 只跑 assembleDebug 验证可编译性，不做签名与发布。
           if [ -z "$KEYSTORE_BASE64" ] || [ -z "$MOX_STORE_PUBLIC_KEY" ]; then
-            echo "::notice::无签名密钥（Dependabot / fork PR）：改跑 assembleDebug 编译验证，跳过 release 签名"
+            echo "::notice::无签名密钥（Dependabot / fork PR）：仅跑 assembleDebug 做编译验证；跳过 release 签名，不产出 release APK，也不会发布任何 release 包"
             gradle clean assembleDebug --stacktrace 2>&1 | tee /tmp/build.log
             rc=${PIPESTATUS[0]}
-            if [ "$rc" -eq 0 ]; then echo "BUILD_OK=1" >> "$GITHUB_OUTPUT"; echo "DEBUG_BUILD_OK（依赖升级编译通过）"; exit 0; fi
+            if [ "$rc" -eq 0 ]; then
+              echo "BUILD_OK=1" >> "$GITHUB_OUTPUT"
+              echo "DEBUG_ONLY=1" >> "$GITHUB_OUTPUT"
+              echo "DEBUG_BUILD_OK（仅编译验证通过：只有 debug APK，无 release APK）"
+              exit 0
+            fi
             echo "DEBUG_BUILD_FAIL rc=$rc"; echo "BUILD_OK=0" >> "$GITHUB_OUTPUT"; exit 1
           fi
           n=0
@@ -216,7 +221,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: moxsh-apk
+          # debug-only 构建的 artifact 用独立后缀，避免被误当成 release 包下载。
+          name: moxsh-apk${{ steps.build.outputs.DEBUG_ONLY == '1' && '-debug-only' || '' }}
           # debug 构建没有 release APK，找不到文件不报警。
           path: |
             moxsh/app/build/outputs/apk/release/*.apk

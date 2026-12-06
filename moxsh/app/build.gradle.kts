@@ -10,6 +10,7 @@ plugins {
 import java.util.Properties
 import java.net.HttpURLConnection
 import java.net.URL
+import org.gradle.api.GradleException
 
 // 读取 local.properties（已被 .gitignore 忽略，不进 git）注入 GitHub client_id
 // 设备流（Device Flow）只需 client_id，无需任何 client_secret / private key
@@ -70,8 +71,8 @@ android {
             enableV3Signing = true
             enableV4Signing = true
             // CI 注入（workflow 的 KEYSTORE_* + Secrets）。只有「文件存在 + 四项凭据齐全」
-            // 才算一份可用的正式 keystore；任何缺项都保持空配置，由 buildTypes 回退 debug，
-            // 绝不让半配置的 signingConfig 参与签名而把构建/发布打挂。
+            // 才算一份可用的正式 keystore；任何缺项都保持空配置，由下方 release 签名校验
+            // fail-loud 拦截。绝不让半配置的 signingConfig 静默回退 debug 产出 release 包。
             val ksPath = System.getenv("KEYSTORE_PATH")
             val ksPass = System.getenv("KEYSTORE_PASSWORD")
             val alias = System.getenv("KEY_ALIAS")
@@ -85,8 +86,8 @@ android {
                 keyPassword = keyPass
             }
         }
-        // debug 兜底签名也开全部方案：本地 clone 直接 assembleRelease / assembleDebug
-        // 都拿到完整签名的可安装包，且不崩构建。
+        // debug 签名也开全部方案：本地 clone 直接 assembleDebug 即可拿到完整签名的可安装包。
+        // 注意：debug 配置仅服务 debug 构建；release 构建禁止回退到它（见下方校验）。
         getByName("debug") {
             enableV1Signing = true
             enableV2Signing = true
@@ -102,13 +103,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 有完整正式 keystore（CI）用 release 签名；否则优雅回退 debug 签名。
-            // signingConfigs.release 仅在「文件+四项凭据齐全」时才有 storeFile，
-            // 故 storeFile==null 即代表「本地无 keystore」，此时引用 debug 永不崩。
-            signingConfig = if (signingConfigs.getByName("release").storeFile != null)
-                signingConfigs.getByName("release")
-            else
-                signingConfigs.getByName("debug")
+            // 正式 release 构建必须且只能用 release 签名，不再回退 debug。
+            // signingConfigs.release 仅在「文件+四项凭据齐全」时才有 storeFile；
+            // 缺凭据时由下方 verifyReleaseSigning 前置任务直接构建失败。
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
@@ -138,6 +136,31 @@ android {
         // （方法仅存在于实现类，Groovy 动态派发才可用）——Kotlin DSL 必须用属性形式。
         disable += "ExpiredTargetSdkVersion"
     }
+}
+
+// ── release 签名 fail-loud 校验 ────────────────────────────────────────────────
+// release buildType 固定引用 signingConfigs.release。若缺 KEYSTORE_* 凭据，其 storeFile
+// 为 null，所有 release 打包任务都依赖这个无前置的检查任务，缺凭据立即失败，
+// 杜绝产出「名为 release、实为 debug 签名」的 APK。assembleDebug 路径不触发。
+val verifyReleaseSigning = tasks.register("verifyReleaseSigning") {
+    group = "moxsh"
+    description = "release 构建前校验正式签名凭据，缺凭据直接失败，禁止 debug 回退"
+    doLast {
+        if (android.signingConfigs.getByName("release").storeFile == null) {
+            throw GradleException(
+                "缺少正式签名凭据：KEYSTORE_PATH / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD " +
+                    "未配置齐全，或 keystore 文件不存在。拒绝用 debug 签名产出 release 包；" +
+                    "仅做编译验证请改用 assembleDebug。"
+            )
+        }
+    }
+}
+tasks.matching { t ->
+    t.name == "assembleRelease" || t.name == "bundleRelease" ||
+        (t.name.startsWith("assemble") && t.name.endsWith("Release")) ||
+        (t.name.startsWith("bundle") && t.name.endsWith("Release"))
+}.configureEach {
+    dependsOn(verifyReleaseSigning)
 }
 
 // ── 运行环境 bootstrap 包：构建时尽力拉取进 assets（实现"装上即用"，避免首次启动联网下载）──
