@@ -120,81 +120,90 @@ jobs:
         run: |
           set -u
           API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${RID}/attach_files"
-          cd dist
-          : > /tmp/gassets.tsv
+          WORKDIR="$GITHUB_WORKSPACE/dist"
+          : "${RID:?未解析到 Release id}"; cd "$WORKDIR" || exit 1
+          mkdir -p /tmp/gu && rm -f /tmp/gu/*
+
+          # 读取现有资产名与大小（供增量判断）。
+          : > /tmp/gu/existing.tsv
           for page in 1 2 3; do
-            curl -sS --connect-timeout 10 --max-time 30 -o /tmp/glist.json \
+            curl -sS --connect-timeout 10 --max-time 30 -o /tmp/gu/list.json \
               -H "Authorization: token ${GITEE_TOKEN}" "${API}?per_page=100&page=${page}" || break
             python3 -c 'import json,sys
-              d=json.load(open(sys.argv[1])); rows=d if isinstance(d,list) else []
-              print("\n".join("%s\t%s\t%s" % (a.get("name",""), a.get("id",""), a.get("size","")) for a in rows if isinstance(a,dict)))' \
-              /tmp/glist.json >> /tmp/gassets.tsv 2>/dev/null || true
-            n=$(python3 -c 'import json; d=json.load(open("/tmp/glist.json")); print(len(d) if isinstance(d,list) else 0)' 2>/dev/null || echo 0)
+          d=json.load(open(sys.argv[1])); rows=d if isinstance(d,list) else []
+          print("\n".join("%s\t%s" % (a.get("name",""),a.get("size","")) for a in rows if isinstance(a,dict)))' \
+              /tmp/gu/list.json >> /tmp/gu/existing.tsv 2>/dev/null || true
+            n=$(python3 -c 'import json; d=json.load(open("/tmp/gu/list.json")); print(len(d) if isinstance(d,list) else 0)' 2>/dev/null || echo 0)
             [ "$n" -lt 100 ] && break
           done
-          existing="$(cut -f1 /tmp/gassets.tsv)"
-          has() { printf '%s\n' "$existing" | grep -Fxq "$1"; }
+
+          # 单个文件：动态 max-time（保守 12KB/s，下限 600s）+ 有限重试；结果落盘。
           upload_one() {
-            local src="$1" remote="$2"
+            local src="$1" remote="$2" tag="$3"
             local fsz; fsz=$(stat -c%s "$src")
-            if has "$remote"; then
-              local gsz; gsz=$(awk -F'\t' -v n="$remote" '$1==n {print $3; exit}' /tmp/gassets.tsv)
-              if [ "$gsz" = "$fsz" ]; then echo "SKIP 已存在且大小一致: $remote"; return 0; fi
-              echo "WARN 远端大小不一致，重新上传: $remote (local=$fsz remote=$gsz)"
+            local gsz; gsz=$(awk -F'\t' -v n="$remote" '$1==n {print $2; exit}' /tmp/gu/existing.tsv)
+            if [ -n "$gsz" ] && [ "$gsz" = "$fsz" ]; then
+              echo "SKIP 已存在且大小一致: $remote" > "/tmp/gu/res.$tag"; return 0
             fi
-            local limit=420; [ "$fsz" -gt 20000000 ] && limit=900
+            [ -n "$gsz" ] && echo "WARN 远端大小不一致，重传: $remote (local=$fsz remote=$gsz)"
+            local limit=$(( fsz / 4096 + 600 )); [ "$limit" -lt 600 ] && limit=600
             local code=""
             for attempt in 1 2; do
-              code="$(curl -sS -o /tmp/g.json -w '%{http_code}' -X POST \
+              code="$(curl -sS -o "/tmp/gu/body.$tag" -w '%{http_code}' -X POST \
                 --connect-timeout 15 --max-time "$limit" \
                 -H "Authorization: token ${GITEE_TOKEN}" \
                 "${API}" -F "file=@${src};filename=${remote}" 2>/dev/null)" || code=000
-              if [ "$code" = "200" ] || [ "$code" = "201" ]; then break; fi
-              if [ "$code" = "401" ] || [ "$code" = "403" ]; then
-                echo "::error::上传 ${remote} 返回 HTTP ${code}：无附件上传权限"; return 1
+              if [ "$code" = "200" ] || [ "$code" = "201" ]; then
+                echo "OK 上传成功: $remote (${fsz}B, limit=${limit}s)" > "/tmp/gu/res.$tag"; return 0
               fi
-              echo "RETRY ${remote} 第 ${attempt} 次 HTTP=${code} (limit=${limit}s)"
-              [ "$attempt" -lt 2 ] && sleep 10
+              if [ "$code" = "401" ] || [ "$code" = "403" ]; then
+                echo "FAIL 无权限: $remote (HTTP ${code})" > "/tmp/gu/res.$tag"; return 1
+              fi
+              echo "RETRY ${remote} 第 ${attempt} 次 HTTP=${code} (limit=${limit}s)" > "/tmp/gu/res.$tag"
+              [ "$attempt" -lt 2 ] && sleep 5
             done
-            if [ "$code" = "200" ] || [ "$code" = "201" ]; then
-              echo "OK 上传成功: $remote (${fsz} bytes)"; return 0
-            fi
-            echo "FAIL 上传失败: $remote (HTTP ${code})"; return 1
+            echo "FAIL 上传失败: $remote (HTTP ${code})" > "/tmp/gu/res.$tag"; return 1
           }
-          ok=0; fail=0
-          CHUNK_LIMIT=62914560   # 超过 60MB 走分片，规避大文件单连接超时。
-          CHUNK_SIZE=16777216    # 每片 16MB，远低于 Gitee 单附件 100MB 上限。
-          mkdir -p /tmp/parts
-          # 大文件优先，避免小文件占满 job 时间。
-          ordered=$(find . -maxdepth 1 -type f -printf '%s\t%f\n' | sort -rn | cut -f2-)
-          for f in $ordered; do
+          export -f upload_one
+          export API GITEE_TOKEN
+
+          CHUNK_LIMIT=62914560; CHUNK_SIZE=16777216
+          : > /tmp/gu/queue.tsv; i=0
+          for f in $(find . -maxdepth 1 -type f -printf '%f\n' | sort); do
             case "$f" in *.zip|*.tar.gz) continue;; esac
             fsz=$(stat -c%s "$f")
             if [ "$fsz" -gt "$CHUNK_LIMIT" ]; then
-              echo "分片上传: $f (${fsz} bytes)"
-              rm -f /tmp/parts/"${f}".part*
-              split -b "$CHUNK_SIZE" -d -a 2 "$f" /tmp/parts/"${f}".part
-              part_fail=0
-              for p in /tmp/parts/"${f}".part*; do
-                pn=$(basename "$p")
-                upload_one "$p" "$pn" || part_fail=$((part_fail+1))
+              echo "分片准备: $f (${fsz}B)"
+              rm -f /tmp/gu/"${f}".part*
+              split -b "$CHUNK_SIZE" -d -a 2 "$f" /tmp/gu/"${f}".part
+              for p in /tmp/gu/"${f}".part*; do
+                i=$((i+1)); printf '%s\t%s\t%s\n' "$p" "$(basename "$p")" "$i" >> /tmp/gu/queue.tsv
               done
-              # 合并脚本 + 原文件 sha256，让用户可离线还原并校验。
               sum=$(sha256sum "$f" | cut -d' ' -f1)
-              printf '%s  %s\n' "$sum" "$f" > /tmp/parts/"${f}".sha256
+              printf '%s  %s\n' "$sum" "$f" > /tmp/gu/"${f}".sha256
               printf '#!/bin/sh\nset -e\ncat "%s".part* > "%s"\nsha256sum -c "%s".sha256\necho "还原完成: %s"\n' \
-                "$f" "$f" "$f" "$f" > /tmp/parts/"${f}".merge.sh
-              chmod +x /tmp/parts/"${f}".merge.sh
-              upload_one /tmp/parts/"${f}".sha256 "${f}.sha256" || part_fail=$((part_fail+1))
-              upload_one /tmp/parts/"${f}".merge.sh "${f}.merge.sh" || part_fail=$((part_fail+1))
-              if [ "$part_fail" -eq 0 ]; then
-                echo "OK 分片上传完成: $f"; ok=$((ok+1))
-              else
-                echo "FAIL 分片上传有 ${part_fail} 项失败: $f"; fail=$((fail+1))
-              fi
+                "$f" "$f" "$f" "$f" > /tmp/gu/"${f}".merge.sh
+              chmod +x /tmp/gu/"${f}".merge.sh
+              i=$((i+1)); printf '%s\t%s\t%s\n' /tmp/gu/"${f}".sha256 "${f}.sha256" "$i" >> /tmp/gu/queue.tsv
+              i=$((i+1)); printf '%s\t%s\t%s\n' /tmp/gu/"${f}".merge.sh "${f}.merge.sh" "$i" >> /tmp/gu/queue.tsv
             else
-              upload_one "$f" "$f" && ok=$((ok+1)) || fail=$((fail+1))
+              i=$((i+1)); printf '%s\t%s\t%s\n' "$f" "$f" "$i" >> /tmp/gu/queue.tsv
             fi
           done
-          echo "上传结果：${ok} 个文件成功 / ${fail} 个失败（大文件已分片）"
+
+          echo "待传条目: $i"
+          # 有限并发（保守 -P3），每个 worker 结果写独立文件。
+          cat /tmp/gu/queue.tsv | xargs -P3 -d '\n' -I{} bash -c '
+            IFS=$'"'"'\t'"'"' read -r src remote tag <<< "$1"
+            upload_one "$src" "$remote" "$tag" || true
+          ' _ {}
+
+          # 汇总结果（退出码严格统计，不吞失败）。
+          ok=0; fail=0
+          for r in /tmp/gu/res.*; do
+            [ -f "$r" ] || continue
+            if grep -q '^OK' "$r"; then ok=$((ok+1)); else fail=$((fail+1)); fi
+            cat "$r"
+          done
+          echo "上传结果：${ok} 成功 / ${fail} 失败"
           [ "$fail" -eq 0 ] || exit 1
