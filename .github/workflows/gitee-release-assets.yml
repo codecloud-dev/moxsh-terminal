@@ -202,7 +202,7 @@ jobs:
           ok=0; fail=0
           for r in /tmp/gu/res.*; do
             [ -f "$r" ] || continue
-            if grep -q '^OK' "$r"; then ok=$((ok+1)); else fail=$((fail+1)); fi
+            if grep -qE '^(OK|SKIP) ' "$r"; then ok=$((ok+1)); else fail=$((fail+1)); fi
             cat "$r"
           done
           echo "上传结果：${ok} 成功 / ${fail} 失败"
