@@ -21,7 +21,8 @@ fn rotr(x: u32, n: u32) -> u32 {
 /// 计算 SHA-256 摘要。
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u64) * 8;
@@ -150,9 +151,7 @@ pub fn nonce_hex() -> String {
         // 理论上不可达（getrandom + urandom 双保险）；宁可短 nonce 也绝不固定全零。
         return String::new();
     }
-    b.iter()
-        .map(|x| format!("{:02x}", x))
-        .collect::<String>()
+    b.iter().map(|x| format!("{:02x}", x)).collect::<String>()
 }
 
 #[cfg(test)]
@@ -185,7 +184,9 @@ mod tests {
     fn sha256_448bit_single_block_boundary() {
         // 56 字节（448-bit）：padding 恰好占满一个额外块，验证块边界处理
         assert_eq!(
-            hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            hex(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
     }

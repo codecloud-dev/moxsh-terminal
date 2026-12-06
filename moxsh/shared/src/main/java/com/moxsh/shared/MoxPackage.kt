@@ -14,7 +14,8 @@ import org.json.JSONObject
  *
  * native 对应关系（terminal-core/src/lib.rs，Rust）：
  *  - [nativeOpen]     -> `moxsh_mox_open`（打开包并扫描条目，返回句柄）
- *  - [nativeVerify]   -> `moxsh_mox_verify`（HMAC-SHA256(secret, manifest) 验签，复用 crypto.rs）
+ *  - [nativeVerify]   -> `moxsh_mox_verify`（兼容旧 HMAC 验签）
+ *  - [nativeVerifyEd25519] -> `moxsh_mox_verify_ed25519`（推荐的公钥验签）
  *  - [nativeExtract]  -> `moxsh_mox_extract`（解包 manifest/signature/payload 到目录）
  *  - [nativeList]     -> `moxsh_mox_list`（条目行数组 `name|size`）
  *  - [nativeManifest] -> `moxsh_mox_manifest`（manifest.json 原文，Kotlin 用平台 org.json 解析）
@@ -46,6 +47,9 @@ object MoxPackage {
 
     /** 验签：0=通过，-5=签名不符，其他负数=错误码（见 moxpkg.rs 错误码表）。 */
     private external fun nativeVerify(handle: Long, secret: String): Int
+
+    /** Ed25519 公钥验签：0=通过，-5=签名不符，其他负数=错误码。 */
+    private external fun nativeVerifyEd25519(handle: Long, publicKeyHex: String): Int
 
     /** 解包到 outDir（manifest.json/signature/payload 目录递归展开），成功返回 true。 */
     private external fun nativeExtract(handle: Long, outDir: String): Boolean
@@ -107,6 +111,20 @@ object MoxPackage {
         if (handle == 0L) return false
         try {
             nativeVerify(handle, secret) == 0
+        } finally {
+            nativeClose(handle)
+        }
+    }.getOrDefault(false)
+
+    /**
+     * 非对称验签（推荐）：公钥 64 位 hex 由构建期注入，APK 内不含任何可伪造签名的密钥。
+     * @return true=签名有效；false=签名不符 / 公钥格式错误 / native 未就绪。
+     */
+    fun verifyWithPublicKey(path: String, publicKeyHex: String): Boolean = runCatching {
+        val handle = nativeOpen(path)
+        if (handle == 0L) return false
+        try {
+            nativeVerifyEd25519(handle, publicKeyHex) == 0
         } finally {
             nativeClose(handle)
         }

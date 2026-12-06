@@ -54,6 +54,12 @@ pub struct Parser {
     pub clipboard: Option<String>,
     /// OSC 8 当前活动超链接 URI（空=无）。`8;params;uri` 开始、`8;;` 结束。
     active_hyperlink: Option<String>,
+    /// 当前 CSI 是否是 SGR 1006 鼠标上报（`CSI < Cb;Cx;Cy M/m`）。
+    /// 这类序列是**到达的鼠标事件**，不得作用于屏幕（旧实现把 `M` 当滚动、
+    /// 参数当文本打印），只解码入队并透传给 App。
+    mouse_report: bool,
+    /// 已从 PTY 输出解析出的鼠标事件队列（App 侧取走消费）。
+    mouse_events: Vec<MouseEvent>,
 }
 
 impl Default for Parser {
@@ -75,6 +81,8 @@ impl Parser {
             modes: Modes::default(),
             clipboard: None,
             active_hyperlink: None,
+            mouse_report: false,
+            mouse_events: Vec::new(),
         }
     }
 
@@ -203,6 +211,7 @@ impl Parser {
                 self.params.clear();
                 self.cur_param = 0;
                 self.private = false;
+                self.mouse_report = false;
             }
             b']' => {
                 self.state = State::OscString;
@@ -251,7 +260,15 @@ impl Parser {
                 self.push_param();
                 self.state = State::CsiParam;
             }
-            b'?' => { self.private = true; }
+            // SGR 1006 鼠标上报：`ESC [ < Cb;Cx;Cy M/m`。`<` 不是 CSI 参数，
+            // 只作标记；后续参数解码为事件入队，绝不当滚动/文本写进屏幕。
+            b'<' => {
+                self.mouse_report = true;
+                self.state = State::CsiParam;
+            }
+            b'?' => {
+                self.private = true;
+            }
             _ => {
                 self.dispatch_csi(screen, b);
                 self.state = State::Ground;
@@ -272,11 +289,32 @@ impl Parser {
             b';' => {
                 self.push_param();
             }
+            b'M' | b'm' if self.mouse_report => {
+                self.push_param();
+                if let Some(ev) = decode_sgr_mouse(&self.params, b) {
+                    // 队列有界：App 长时间不取时丢最旧事件，防无界增长。
+                    if self.mouse_events.len() >= 128 {
+                        self.mouse_events.remove(0);
+                    }
+                    self.mouse_events.push(ev);
+                }
+                self.mouse_report = false;
+                self.state = State::Ground;
+            }
             _ => {
                 self.push_param();
                 self.dispatch_csi(screen, b);
                 self.state = State::Ground;
             }
+        }
+    }
+
+    /// 取走一个已解析的鼠标事件（App 输入层消费；无事件返回 None）。
+    pub fn take_mouse_event(&mut self) -> Option<MouseEvent> {
+        if self.mouse_events.is_empty() {
+            None
+        } else {
+            Some(self.mouse_events.remove(0))
         }
     }
 
@@ -298,9 +336,7 @@ impl Parser {
                 screen.move_cursor(0, -(n0.max(1) as i32));
             }
             b'G' => screen.set_cursor((n0.max(1) - 1) as usize, screen.cursor_y),
-            b'H' | b'f' => {
-                screen.set_cursor((n1.max(1) - 1) as usize, (n0.max(1) - 1) as usize)
-            }
+            b'H' | b'f' => screen.set_cursor((n1.max(1) - 1) as usize, (n0.max(1) - 1) as usize),
             b'd' => screen.set_cursor(screen.cursor_x, (n0.max(1) - 1) as usize),
             b'J' => screen.erase_in_display(n0),
             b'K' => screen.erase_in_line(n0),
@@ -486,7 +522,6 @@ impl Parser {
         }
         self.osc_buf.clear();
     }
-
 }
 
 /// 鼠标事件（解码自 CSI 鼠标上报序列，供上层输入层转给 UI）。
@@ -520,9 +555,7 @@ pub fn decode_sgr_mouse(params: &[u32], final_byte: u8) -> Option<MouseEvent> {
     let col = u16::try_from(params[1]).ok()?;
     let row = u16::try_from(params[2]).ok()?;
     let released = final_byte == b'm';
-    let modifiers = (((cb >> 2) & 0x01)
-        | ((cb >> 3) & 0x01) << 1
-        | ((cb >> 4) & 0x01) << 2) as u8;
+    let modifiers = (((cb >> 2) & 0x01) | ((cb >> 3) & 0x01) << 1 | ((cb >> 4) & 0x01) << 2) as u8;
     let scroll = cb & 0x40 != 0;
     let raw_btn = (cb & 0x03) as u8;
     let (kind, button) = if scroll {
@@ -567,6 +600,8 @@ impl Parser {
         self.osc_buf.clear();
         self.utf8.clear();
         self.active_hyperlink = None;
+        self.mouse_report = false;
+        self.mouse_events.clear();
     }
 
     /// 标记屏幕为反显（测试/调试用）。
@@ -579,7 +614,7 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screen::{ATTR_BOLD, Screen};
+    use crate::screen::{Screen, ATTR_BOLD};
 
     /// M5-1：普通字符打印——逐格落位、光标推进。
     #[test]
@@ -846,9 +881,9 @@ mod tests {
     fn utf8_prefix_broken_by_escape_does_not_poison_next_char() {
         let mut s = Screen::new(20, 3, 8);
         let mut p = Parser::new();
-        p.feed(&mut s, &[0xE4]);                 // "中" 首字节
-        p.feed(&mut s, b"\x1b[2J");              // ED2 全屏擦除打断
-        p.feed(&mut s, b"\x1b[1;1H");            // CUP 归位到 (0,0)，让断言坐标确定
+        p.feed(&mut s, &[0xE4]); // "中" 首字节
+        p.feed(&mut s, b"\x1b[2J"); // ED2 全屏擦除打断
+        p.feed(&mut s, b"\x1b[1;1H"); // CUP 归位到 (0,0)，让断言坐标确定
         p.feed(&mut s, "中".as_bytes());
         assert_eq!(s.cell_at(0, 0).code, 0x4e2d, "ESC 序列打断后汉字应完整显示");
     }
@@ -910,11 +945,29 @@ mod tests {
         // Ctrl+Shift 修饰：cb = 1(button) + 4(shift) + 16(ctrl) = 21
         let e = decode_sgr_mouse(&[21, 3, 4], b'M').unwrap();
         assert_eq!(e.modifiers, 0b101); // shift=1, ctrl=4
-        // 向上滚动 cb=64
+                                        // 向上滚动 cb=64
         let e = decode_sgr_mouse(&[64, 1, 1], b'M').unwrap();
         assert_eq!(e.kind, 2);
         // 参数不足 → None
         assert!(decode_sgr_mouse(&[0, 1], b'M').is_none());
     }
 
+    /// 鼠标事件必须透传给 App：内核不把 SGR 上报序列写进屏幕，也不当滚动执行。
+    #[test]
+    fn sgr_mouse_report_is_queued_not_consumed_by_screen() {
+        let mut s = Screen::new(40, 10, 20);
+        let mut p = Parser::new();
+        // 左键按下 (1,1)、滚动 (64;2;2)、抬起 (0;1;1m)
+        p.feed(&mut s, b"\x1b[<0;1;1M\x1b[<64;2;2M\x1b[<0;1;1m");
+        let a = p.take_mouse_event().expect("应入队第一个鼠标事件");
+        assert_eq!((a.kind, a.button, a.col, a.row), (0, 0, 1, 1));
+        let b = p.take_mouse_event().expect("应入队第二个鼠标事件");
+        assert_eq!((b.kind, b.button, b.col, b.row), (2, 0, 2, 2));
+        let c = p.take_mouse_event().expect("应入队第三个鼠标事件");
+        assert_eq!((c.kind, c.button, c.col, c.row), (1, 0, 1, 1));
+        assert!(p.take_mouse_event().is_none(), "队列取空后应返回 None");
+        // 屏幕不应出现鼠标上报参数文本，也不应被 `M` 滚动污染。
+        assert_eq!(s.cell_at(0, 0).code, 0);
+        assert_eq!(s.cell_at(0, 1).code, 0);
+    }
 }

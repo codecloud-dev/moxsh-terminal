@@ -181,6 +181,22 @@ impl TerminalSession {
         self.parser.clipboard.take()
     }
 
+    /// 取走一个 SGR 1006 鼠标事件，透传给 App 输入层（消费语义）。
+    /// 内核只解码/排队，不解释点击意图，也不把上报序列写进屏幕。
+    pub fn take_mouse_event(&mut self) -> Option<crate::parser::MouseEvent> {
+        self.parser.take_mouse_event()
+    }
+
+    /// OSC 133 shell 集成标记数量（供 App 逐条读取）。
+    pub fn shell_mark_count(&self) -> usize {
+        self.screen.shell_marks.len()
+    }
+
+    /// 第 index 条 OSC 133 标记（越界返回 None）。
+    pub fn shell_mark(&self, index: usize) -> Option<&crate::screen::ShellMark> {
+        self.screen.shell_marks.get(index)
+    }
+
     /// OSC 8 超链接命中测试：绝对行号 + 0 基列号 → URI。
     /// Cell 固定 16 字节不加字段，区间表存在 Screen 侧（full1:750）。
     pub fn hyperlink_at(&self, abs_row: usize, col: usize) -> Option<&str> {
@@ -253,8 +269,7 @@ mod tests {
 
     #[test]
     fn poll_exit_returns_none_while_running() {
-        let mut s =
-            TerminalSession::spawn("/usr/bin/sleep 0.3", 80, 24).expect("spawn sleep");
+        let mut s = TerminalSession::spawn("/usr/bin/sleep 0.3", 80, 24).expect("spawn sleep");
         // 立即轮询：子进程大概率仍在运行（允许极快机器上已退出的抖动，故只断言类型）
         let _ = s.poll_exit();
         // 等它退出后必须能拿到 0
@@ -284,7 +299,8 @@ mod tests {
         let mut s = TerminalSession::spawn("/usr/bin/true", 80, 24).expect("spawn true");
         assert_eq!(s.input_modes(), 0);
         // ?1000 鼠标 + ?1006 SGR + ?2004 括号粘贴
-        s.parser.feed(&mut s.screen, b"\x1b[?1000h\x1b[?1006h\x1b[?2004h");
+        s.parser
+            .feed(&mut s.screen, b"\x1b[?1000h\x1b[?1006h\x1b[?2004h");
         assert_eq!(s.input_modes(), 1 | 2 | 8);
         // ?1000 关闭后 mouse 位清零，SGR/括号粘贴保持
         s.parser.feed(&mut s.screen, b"\x1b[?1000l");
@@ -296,7 +312,8 @@ mod tests {
     fn osc7_cwd_and_osc52_clipboard_take() {
         let mut s = TerminalSession::spawn("/usr/bin/true", 80, 24).expect("spawn true");
         // OSC 7: ESC ] 7 ; file://host/path BEL
-        s.parser.feed(&mut s.screen, b"\x1b]7;file://localhost/home/user\x07");
+        s.parser
+            .feed(&mut s.screen, b"\x1b]7;file://localhost/home/user\x07");
         assert!(s.cwd().contains("/home/user"));
         // OSC 52: ESC ] 52 ; c ; base64 BEL
         s.parser.feed(&mut s.screen, b"\x1b]52;c;aGVsbG8=\x07");
@@ -321,7 +338,8 @@ mod tests {
     #[test]
     fn cast_records_output_and_input_to_file() {
         let mut s = TerminalSession::spawn("/usr/bin/true", 80, 24).expect("spawn true");
-        let path = std::env::temp_dir().join(format!("moxsh-cast-test-{}.cast", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("moxsh-cast-test-{}.cast", std::process::id()));
         s.start_cast(path.to_str().unwrap()).expect("start cast");
         assert!(s.cast_recording());
         TerminalSession::record_cast_output(&mut s.cast, b"hello from pty");

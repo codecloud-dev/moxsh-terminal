@@ -211,8 +211,16 @@ impl Cast {
     /// 尺寸/宽高做上限保护，避免恶意 cast 声明超大网格导致 OOM。
     pub fn replay(&self) -> crate::screen::Screen {
         const MAX_DIM: usize = 500;
-        let cols = if self.width == 0 || self.width > MAX_DIM { 80 } else { self.width };
-        let rows = if self.height == 0 || self.height > MAX_DIM { 24 } else { self.height };
+        let cols = if self.width == 0 || self.width > MAX_DIM {
+            80
+        } else {
+            self.width
+        };
+        let rows = if self.height == 0 || self.height > MAX_DIM {
+            24
+        } else {
+            self.height
+        };
         let mut screen = crate::screen::Screen::new(cols, rows, 2000);
         let mut parser = crate::parser::Parser::new();
         for ev in &self.events {

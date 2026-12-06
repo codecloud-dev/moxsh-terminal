@@ -55,7 +55,10 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0)
         .unwrap_or(20);
-    println!("=== moxsh-terminal-core 真实微基准 (iterations={}) ===", iters);
+    println!(
+        "=== moxsh-terminal-core 真实微基准 (iterations={}) ===",
+        iters
+    );
     println!("（release 构建；数值随机器负载波动，非固定 SLA）\n");
 
     // 1) SHA-256：包管理 / IPC 验签热路径。
@@ -171,10 +174,8 @@ fn main() {
 
     // 6) OverflowBuffer：超大回滚 mmap 落盘 + 尾部回读（触发 spill 与扩容）。
     {
-        let path = std::env::temp_dir().join(format!(
-            "moxsh-bench-overflow-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("moxsh-bench-overflow-{}", std::process::id()));
         let mut b = OverflowBuffer::new(1024 * 1024, path).unwrap();
         let payload = vec![b'x'; 4096];
         let rounds = iters * 512; // 触发首次 spill 与后续多次 mmap 扩容

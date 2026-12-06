@@ -134,6 +134,29 @@ internal fun sendToSession(sessionId: Long, s: String) {
     ExecutionEngine.write(sessionId, s.toByteArray(Charsets.UTF_8))
 }
 
+/**
+ * 取走内核从 PTY 输出里解码出的鼠标上报事件（App 侧消费点）。
+ *
+ * 内核只负责把 SGR 1006 上报序列解码成事件并入队，不解释语义；这些事件是
+ * 「程序侧发来的鼠标反馈」，不能再编码回 PTY（否则形成回环）。App 在每次
+ * 输入事件处理前 drain 一次，避免有界队列积压丢旧事件。返回列表供 UI 做
+ * 光标/选择反馈，当前只保留最后已知坐标，纯函数便于单测。
+ */
+internal fun drainMouseEventsForApp(sessionId: Long): List<TerminalCore.MouseEvent> {
+    if (sessionId <= 0L) return emptyList()
+    val drained = mutableListOf<TerminalCore.MouseEvent>()
+    while (true) {
+        drained += ExecutionEngine.takeMouseEvent(sessionId) ?: break
+    }
+    return drained
+}
+
+/** App 侧消费鼠标上报后的状态：最后已知坐标，供 UI 光标反馈使用。 */
+internal data class AppMouseState(val col: Int, val row: Int)
+
+internal fun appStateFromMouse(events: List<TerminalCore.MouseEvent>): AppMouseState? =
+    events.lastOrNull()?.let { AppMouseState(it.col, it.row) }
+
 // 鼠标修饰键 SGR 编码位（xterm）：Shift=1 Meta(Alt)=2 Ctrl=4，再加 8 表示拖动。
 private const val MOUSE_MOD_SHIFT = 1
 private const val MOUSE_MOD_ALT = 2
@@ -299,6 +322,8 @@ fun TerminalScreen(
                 .pointerInput(sessionId, cellW, cellH) {
                     detectTapGestures { off ->
                         if (sessionId <= 0L || cellW <= 0f || cellH <= 0f) return@detectTapGestures
+                        // App 侧消费内核已解码的鼠标上报（程序反馈），不回送 PTY、防队列积压。
+                        drainMouseEventsForApp(sessionId)
                         val visCol = (off.x / cellW).toInt()
                         val visRow = (off.y / cellH).toInt()
                         // 与 Canvas 绘制使用同一套映射：绝对行 = startRow + 可见行号。

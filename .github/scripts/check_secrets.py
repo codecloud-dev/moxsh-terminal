@@ -14,6 +14,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 EXCLUDE_PATHS = (
     "/.git/",
     "/build/",
+    "/target/",   # cargo 构建产物：依赖 crate 的文档字符串含 PEM 示例，非源码
     "/.gradle/",
     "/node_modules/",   # 依赖目录：含大量 crypto/password 关键字，必然误报
     "local.properties",

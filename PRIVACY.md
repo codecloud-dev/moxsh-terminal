@@ -67,7 +67,7 @@
 - `CloudStoreApi.download()`：`GET <base>/pkg/<id>.mox`，流式写入 `cacheDir/store-<id>.mox`。
 - 云源地址 `DEFAULT_BASE_URL = "https://store.moxsh.local/v1"` 是**占位域名，当前未部署**；`StoreRepository.loadCatalog()` 对任一源失败静默 `runCatching` 跳过后回退 `BuiltinCatalog`（4 条内置示例）。
 - `LocalStoreApi`：扫描 `/sdcard/Download/moxsh-store/` 下的 `.mox` 包（离线安装）。
-- 安装落位：`dataDir/store/installed/<id>/`（应用私有区，免存储权限）；启停标记存 SharedPreferences `moxsh_store`；安装前用 `MoxPackage.verify()` 做 **HMAC-SHA256 验签**，验签密钥由构建期 `MOX_STORE_SECRET` 注入（开发期回退占位常量）。
+- 安装落位：`dataDir/store/installed/<id>/`（应用私有区，免存储权限）；启停标记存 SharedPreferences `moxsh_store`；安装前用 `MoxPackage.verifyWithPublicKey()` 做 **Ed25519 验签**，验签公钥由构建期 `MOX_STORE_PUBLIC_KEY` 注入（开发期回退开发公钥）；签名私钥不进入应用包。
 - **当前版本未实现**：账号、购买流程、付费校验、下载行为上报、安装统计遥测（`price` / `purchased` 字段注明「D17 预留，无支付流程」）。
 
 ### 2.5 命令历史本地队列（`cloud/CommandHistoryStore.kt`）
@@ -224,7 +224,7 @@ Three paths; **the main path is fully offline**:
 - `CloudStoreApi.download()`: `GET <base>/pkg/<id>.mox`, streamed into `cacheDir/store-<id>.mox`.
 - `DEFAULT_BASE_URL = "https://store.moxsh.local/v1"` is a **placeholder domain, not deployed**; `StoreRepository.loadCatalog()` silently `runCatching`-skips any failing source and falls back to `BuiltinCatalog` (4 built-in examples).
 - `LocalStoreApi` scans `/sdcard/Download/moxsh-store/` for `.mox` packages (offline install).
-- Installation lands in `dataDir/store/installed/<id>/` (app-private, no storage permission); enable/disable flags live in SharedPreferences `moxsh_store`; before install, `MoxPackage.verify()` performs **HMAC-SHA256 signature verification** with a secret injected at build time (`MOX_STORE_SECRET`; a dev placeholder otherwise).
+- Installation lands in `dataDir/store/installed/<id>/` (app-private, no storage permission); enable/disable flags live in SharedPreferences `moxsh_store`; before install, `MoxPackage.verifyWithPublicKey()` performs **Ed25519 signature verification** with a public key injected at build time (`MOX_STORE_PUBLIC_KEY`; a dev key otherwise). The signing private key is never bundled.
 - **Not implemented**: accounts, purchase flow, payment verification, download reporting, install telemetry (the `price` / `purchased` fields are explicitly "D17 reserved, no payment flow").
 
 ### 2.5 Local command-history queue (`cloud/CommandHistoryStore.kt`)

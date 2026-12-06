@@ -9,6 +9,15 @@
 # 登录 / 账号相关：保留签名，避免内联/重命名导致运行时反射或序列化问题
 -keep class com.moxsh.auth.** { *; }
 
+# JNI 入口、.mox 验签封装与 IPC AIDL：按名字解析，重命名会导致运行期找不到实现。
+-keep class com.moxsh.core.TerminalCore { *; }
+-keep class com.moxsh.core.TerminalCore$** { *; }
+-keep class com.moxsh.shared.MoxPackage { *; }
+-keep class com.moxsh.plugin.IMoxshPluginApi { *; }
+-keep class com.moxsh.plugin.IMoxshPluginApi$** { *; }
+-keep class com.moxsh.plugin.MoxshPluginApiService { *; }
+-keep class com.moxsh.plugin.MoxshPluginProvider { *; }
+
 # EncryptedSharedPreferences / security-crypto 依赖反射
 -keep class androidx.security.crypto.** { *; }
 

@@ -119,7 +119,10 @@ mod tests {
         let src = "你好，moxsh 🦀".as_bytes();
         let mut out = vec![0u32; src.len()];
         let n = decode_utf8_block(src, &mut out);
-        let s: String = out[..n].iter().map(|&c| char::from_u32(c).unwrap_or('?')).collect();
+        let s: String = out[..n]
+            .iter()
+            .map(|&c| char::from_u32(c).unwrap_or('?'))
+            .collect();
         assert_eq!(s, "你好，moxsh 🦀");
     }
 }

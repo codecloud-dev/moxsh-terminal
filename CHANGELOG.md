@@ -15,7 +15,6 @@
 
 ### 新增
 
-- **内核身份可核对（kernel.rs）**：新增 `moxsh-kernel 1.2.0` 身份模块，向 JNI 暴露 `moxsh_kernel_identity`（自研 clean-room 声明，明确"不衍生 Termux terminal-emulator 源码"）与 `moxsh_kernel_has_capability`（11 项能力清单）。澄清边界：终端仿真内核（VT 解析/屏幕/回滚/渲染/PTY）全部自研；Termux 只出现在**用户态 bootstrap rootfs**（磁盘契约兼容）与**插件 Intent 协议**（共享契约、不共享代码），均非终端内核。C-ABI 长度探测/缓冲不足/null 安全共 6 项新测试，全量 102 项通过。
 
 - **OSC 7 / 8 / 133 内核解析**：`parser.rs` 现识别 OSC 7（CWD 通知，写入 `Screen.cwd`）、OSC 8（超链接区间，`Screen` 独立表记录行/列范围与 URI——Cell 固定 16 字节不加字段）、OSC 133（shell 集成：`A`/`B`/`C` 分段标记与 `D` 退出码）。为「点击命令跳到输出开头」、超链接点击、CWD 显示提供数据基础。
 - **SGR 1006 鼠标事件解码**：新增 `MouseEvent` 与 `decode_sgr_mouse()`，把 `ESC [ < Cb;Cx;Cy M/m` 解码为按键 / 坐标 / 修饰键事件（内核侧已就位，App 输入层接线续做）。
@@ -55,6 +54,28 @@
 - `FuzzyHistory.kt` 真编译 **EXIT=0**，13 项子序列/评分/排序断言全过；`TermuxImporter.kt` 真编译 **EXIT=0**，15 项解析/分流/回退/落盘断言全过。
 - 完整 Android 构建 `gradle --no-daemon compileDebugKotlin --offline`：**BUILD SUCCESSFUL（EXIT=0，183 tasks）**，全部 Kotlin 改动真机编译链通过（含新增 Ctrl-R 面板与本地历史）。
 - JNI 桥接 `bridge.cpp` 以 g++ `-fsyntax-only` 验证新增 3 个 C-ABI 转发：**EXIT=0**。
+
+## [1.2.0] - 2026-12-06
+
+### 正式发布
+
+- **内核身份可核对（kernel.rs）**：`moxsh-kernel 1.2.0` 身份模块转为正式版本，向 JNI 暴露 `moxsh_kernel_identity`（自研 clean-room 声明，明确"不衍生 Termux terminal-emulator 源码"）与 `moxsh_kernel_has_capability`（11 项能力清单）。终端仿真内核（VT 解析/屏幕/回滚/渲染/PTY）全部自研；Termux 只出现在用户态 bootstrap rootfs 与插件 Intent 协议两处磁盘/协议契约中，均非终端内核。`IMPLEMENTATION = "moxsh-clean-room"` 保持不变。
+- **版本对齐**：Android `versionName` 1.2.0 / `versionCode` 68；Rust crate 1.2.0；SECURITY 支持线 1.2.x。
+
+### 新增
+
+- **鼠标事件透传 App**：内核解析 `CSI < Cb;Cx;Cy M/m`（SGR 1006），不再把鼠标上报当滚动或文本写进屏幕，而是解码入队经 C-ABI/JNI 暴露给 Kotlin（`TerminalCore.MouseEvent`、`ExecutionEngine.takeMouseEvent`）。点击意图完全由 App 输入层决定。
+- **括号粘贴 Writer 套壳**：内核新增 `BracketedPasteWriter<W: Write>` 与 `paste::wrap_paste`，Kotlin 粘贴入口复用同一实现；粘贴文本中的 ESC 被剔除，避免夹带结束标记或控制序列。
+- **OSC 7/8/133 的 App 侧接口**：C-ABI/JNI 增补 OSC 133 shell 标记读取（`TerminalCore.ShellMark`）；OSC 7 CWD 与 OSC 8 超链接命中已有接口一并纳入版本能力核对。
+- **save_cursor / restore_cursor 属性补全**：DECSC/DECRC 除位置与 SGR 外，同时保存/恢复自动换行模式（DECAWM），备用屏进出同样还原。
+- **插件/包验签改非对称**：`DEV_FALLBACK_SECRET` 移除，改为构建期注入 Ed25519 公钥；验签走 `MoxPackage.verifyWithPublicKey`，私钥不进入 APK；release 构建保持 fail-closed。
+
+### 维护
+
+- release 构建 `isMinifyEnabled = true` 保持开启，补齐组件与 IPC 接口的 R8 keep 规则。
+- 滚动 tag `terminal-latest` 的 workflow 在刷新 Release 时同步移动 tag 引用。
+- 各模块 `compileSdk` / `targetSdk` 与 `minSdk` 声明对齐文档。
+- 路线图收口到 M7；端云协同 AI 标注暂缓。
 
 ## [1.1.0] - 2026-12-03
 

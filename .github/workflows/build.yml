@@ -143,12 +143,12 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          # 商店验签密钥（P0 守卫：release 未注入即构建失败，禁止回退公开占位值）
-          MOX_STORE_SECRET: ${{ secrets.MOX_STORE_SECRET }}
+          # 商店验签公钥（公开值；release 未注入即构建失败，禁止回退开发期公钥）
+          MOX_STORE_PUBLIC_KEY: ${{ vars.MOX_STORE_PUBLIC_KEY || secrets.MOX_STORE_PUBLIC_KEY }}
         run: |
           set +e
           # 无签名密钥的 PR 只跑 assembleDebug 验证可编译性，不做签名与发布。
-          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$MOX_STORE_SECRET" ]; then
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$MOX_STORE_PUBLIC_KEY" ]; then
             echo "::notice::无签名密钥（Dependabot / fork PR）：改跑 assembleDebug 编译验证，跳过 release 签名"
             gradle clean assembleDebug --stacktrace 2>&1 | tee /tmp/build.log
             rc=${PIPESTATUS[0]}
@@ -245,6 +245,11 @@ jobs:
           NOTES=$(printf 'moxsh-terminal 滚动构建（每次 push 到 main 自动刷新）。\n\n- 代码版本：`%s`\n- commit：`%s`\n- 构建时间：%s\n- 变更记录：见仓库 CHANGELOG.md 与 Releases 页面\n\n> 这是**滚动最新版**，不是语义化版本；需要固定版本请用带 `v` 前缀的历史 Release。' \
             "$VER" "$SHA7" "$STAMP")
           gh release edit "$TAG" --title "moxsh terminal $VER · 滚动最新版" --notes "$NOTES" || true
+          # Release 元数据更新不会移动 git tag 引用；显式把滚动 tag 指到本次 commit。
+          # 只动 terminal-latest，历史语义化 tag 一律不碰。
+          git fetch --force --tags origin "refs/tags/$TAG:refs/tags/$TAG" || true
+          git tag -f "$TAG" "${{ github.sha }}"
+          git push --force origin "refs/tags/$TAG"
           for f in app/build/outputs/apk/release/*.apk; do
             [ -e "$f" ] || continue
             gh release delete-asset "$TAG" "$(basename "$f")" --yes 2>/dev/null || true

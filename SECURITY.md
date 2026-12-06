@@ -3,7 +3,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/响应时效-72%20小时内-8a7bff" alt="72 小时响应">
   <img src="https://img.shields.io/badge/报告渠道-GitHub%20私密漏洞-181717?logo=github&logoColor=white" alt="私密报告">
-  <img src="https://img.shields.io/badge/签名-HMAC--SHA256-3DDC84" alt="HMAC-SHA256">
+  <img src="https://img.shields.io/badge/签名-Ed25519-3DDC84" alt="Ed25519">
 </p>
 
 **目录**
@@ -21,8 +21,8 @@ moxsh 目前处于快速迭代阶段，安全修复仅针对最新发布的版�
 
 | 版本 | 支持状态 |
 | --- | --- |
-| 1.1.x（当前发布线，versionName 1.1.0） | 支持 |
-| 更早版本 | 不支持，请升级 |
+| 1.2.x（当前发布线，versionName 1.2.0） | 支持 |
+| 1.1.x 及更早版本 | 不支持，请升级 |
 
 ## 报告漏洞
 
@@ -59,14 +59,9 @@ moxsh 是一个终端与容器环境，以下行为属于**设计预期**，不�
 ## 加密通信与签名
 
 - 发行版 rootfs 下载强制 sha256 校验，国内镜像与官方源结果必须一致
-- **插件签名现状（2026-11-11 复核后如实标注）**：当前实现使用共享密钥 HMAC-SHA256 校验
-  （见 `moxsh/plugins/plugin-store/src/main/java/com/moxsh/plugin/store/StoreRepository.kt`）。
-  密钥由构建期 `MOX_STORE_SECRET` 注入 `BuildConfig`；`plugin-store/build.gradle.kts` 已做
-  **fail-closed**：release 构建若未注入真实密钥会直接构建失败，禁止回退到源码里的开发期占位常量，
-  因此「反编译 APK 直接取得生产签名密钥」这条旧描述已不再成立。
-- **仍未收口的差距（真实存在）**：`moxsh-suite/spec/plugin-manifest.schema.json` 定义了
-  ed25519 / rsa-pss / ecdsa 非对称签名、`keyId` 密钥轮换与 `timestamp` 时间戳；
-  `moxsh-plugins/schema/catalog.schema.json` 与 `schema/entry-schema.json` 已于 2026-11-11
-  补齐同构的 `integrity` / `signature` / `signingKeyId` 字段（契约先行），但**终端侧验签代码尚未迁移**：
-  仍是对称 HMAC、无 `keyId` 轮换、不校验签名过期或撤销。共享密钥一旦从已分发 APK 中被提取，
-  伪造官方插件仍是有效攻击面。这是**已知差距**，不是设计选择，欢迎通过私密渠道报告。
+- **插件与包签名**：安装前用 Ed25519 公钥验签（`MoxPackage.verifyWithPublicKey`），
+  验签公钥经构建期 `MOX_STORE_PUBLIC_KEY` 注入 `BuildConfig`，签名私钥不进入仓库或 APK。
+  `plugin-store/build.gradle.kts` 对 release 构建做 **fail-closed**：未注入正式公钥直接构建失败，
+  禁止回退到开发期公钥。验签覆盖包内 manifest 原始字节；`keyId` 轮换与时间戳校验尚未实现，
+  版本下限与撤销名单由可信目录策略在验签后独立执行。
+- **IPC 握手**：仍使用 HMAC-SHA256 做会话鉴权，该密钥不用于包签名，二者不共用。

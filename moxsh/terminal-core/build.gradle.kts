@@ -26,7 +26,7 @@ tasks.named("preBuild") { dependsOn(cargoNdkBuild) }
 
 android {
     namespace = "com.moxsh.core"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         minSdk = 28
@@ -34,7 +34,8 @@ android {
     }
 
     buildTypes {
-        release { isMinifyEnabled = false }
+        // JNI 入口靠方法名解析，keep 规则由 consumer-rules.pro 随 AAR 传递。
+        release { isMinifyEnabled = true }
     }
 
     compileOptions {

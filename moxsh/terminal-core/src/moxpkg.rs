@@ -236,7 +236,10 @@ fn json_string_array(src: &str, key: &str) -> Vec<String> {
         let end = s.find('"').unwrap_or(s.len());
         out.push(s[..end].to_string());
         rest = &s[end..];
-        match rest.strip_prefix('"').and_then(|r| r.trim_start().strip_prefix(',')) {
+        match rest
+            .strip_prefix('"')
+            .and_then(|r| r.trim_start().strip_prefix(','))
+        {
             Some(after) => rest = after,
             None => return out,
         }
@@ -249,7 +252,9 @@ fn json_f64_value(src: &str, key: &str) -> Option<f64> {
     let pos = src.find(&pat)? + pat.len();
     let rest = src[pos..].trim_start().strip_prefix(':')?.trim_start();
     let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E'))
+        .find(|c: char| {
+            !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E')
+        })
         .unwrap_or(rest.len());
     rest[..end].parse::<f64>().ok()
 }
@@ -360,7 +365,10 @@ impl MoxPackage {
                             }
                         };
                         let size = e.header().size().unwrap_or(0);
-                        pkg.entries.push(MoxEntry { name: name.clone(), size });
+                        pkg.entries.push(MoxEntry {
+                            name: name.clone(),
+                            size,
+                        });
                         // 只缓存三个小条目的字节。
                         let wanted = match name.as_str() {
                             ENTRY_MANIFEST => Some(&mut pkg.manifest),
@@ -436,6 +444,27 @@ impl MoxPackage {
         Ok(consttime_eq_hex(&expect_hex, sig))
     }
 
+    /// Ed25519 公钥验签：包内 `signature` 条目是 128 位小写 hex（64 字节签名），
+    /// 公钥由构建期注入（公开值，不含私钥）。相比 HMAC，APK 内不含任何可伪造
+    /// 签名的共享密钥。
+    /// 通过 Ok(true)，签名不符 / 格式非法 Ok(false)，非 .mox 包返回错误。
+    pub fn verify_ed25519(&self, public_key: &[u8; 32]) -> Result<bool, MoxError> {
+        let (Some(manifest), Some(sig)) = (&self.manifest, &self.signature) else {
+            return if self.manifest.is_some() {
+                Ok(false)
+            } else {
+                Err(MoxError::NotAMox)
+            };
+        };
+        let bytes = decode_hex_128(sig);
+        let Some(bytes) = bytes else {
+            return Ok(false);
+        };
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(&bytes);
+        Ok(crate::ed25519::verify(public_key, &signature, manifest))
+    }
+
     /// 解包到 `out_dir`（manifest.json / signature / payload/**；未知顶级条目
     /// 跳过，防御外来包夹带）。路径安全由 `tar::Entry::unpack_in` 保证：
     /// 拒绝绝对路径与 `..` 逃逸条目，命中即整体报 [`MoxError::ExtractFailed`]。
@@ -475,9 +504,8 @@ impl MoxPackage {
                 .map_err(MoxError::Io)?
                 .to_string_lossy()
                 .into_owned();
-            let allowed = name == ENTRY_MANIFEST
-                || name == ENTRY_SIGNATURE
-                || name.starts_with("payload/");
+            let allowed =
+                name == ENTRY_MANIFEST || name == ENTRY_SIGNATURE || name.starts_with("payload/");
             if !allowed {
                 continue;
             }
@@ -486,6 +514,21 @@ impl MoxPackage {
         }
         Ok(())
     }
+}
+
+/// 解析 128 位 hex（Ed25519 签名 64 字节）；大小写不敏感，非法字符返回 None。
+fn decode_hex_128(s: &str) -> Option<Vec<u8>> {
+    if s.len() != 128 {
+        return None;
+    }
+    s.as_bytes()
+        .chunks(2)
+        .map(|c| {
+            let hi = (c[0] as char).to_digit(16)? as u8;
+            let lo = (c[1] as char).to_digit(16)? as u8;
+            Some((hi << 4) | lo)
+        })
+        .collect()
 }
 
 /// 恒时 hex 比较（长度不同立即 false；等长时全量异或累积，无早退分支）。
@@ -619,6 +662,30 @@ mod tests {
         assert!(pkg_gz.verify(SECRET).unwrap());
     }
 
+    // 2b. Ed25519 公钥验签：私钥签名、公钥随包外注入；篡改 manifest 必拒。
+    #[test]
+    fn test_verify_ed25519_ok_and_rejects_tamper() {
+        let seed = [0x42u8; 32];
+        let manifest = sample_manifest();
+        let (sig, pk) = crate::ed25519::sign(&seed, manifest.as_bytes());
+        let sig_hex: String = sig.iter().map(|b| format!("{b:02x}")).collect();
+        let mut all = vec![
+            (ENTRY_MANIFEST, manifest.as_bytes().to_vec()),
+            (ENTRY_SIGNATURE, sig_hex.into_bytes()),
+        ];
+        all.extend(sample_payload().iter().map(|(n, d)| (*n, d.to_vec())));
+        let refs: Vec<(&str, &[u8])> = all.iter().map(|(n, d)| (*n, d.as_slice())).collect();
+        let bytes = build_tar(&refs);
+        let pkg = MoxPackage::open_from_bytes_for_test(&bytes).unwrap();
+        assert!(pkg.verify_ed25519(&pk).unwrap(), "正确公钥应验签通过");
+        assert!(
+            !pkg.verify_ed25519(&[0u8; 32]).unwrap_or(false),
+            "错误公钥应拒绝"
+        );
+        // 旧 HMAC 验签不得误把 Ed25519 签名当通过（两种机制互不串味）。
+        assert!(!pkg.verify(SECRET).unwrap());
+    }
+
     // 3. 篡改 payload 后签名仍对 manifest——验签应仍通过（签名只覆盖 manifest，
     //    payload 完整性由商店侧 sha256 兜底；此处锁定"签名范围 = manifest"的语义）。
     #[test]
@@ -667,11 +734,20 @@ mod tests {
         let pkg = MoxPackage::open_from_bytes_for_test(&bytes).unwrap();
         let out = tmp_dir("extract");
         pkg.extract_to(&out).unwrap();
-        assert_eq!(fs::read(out.join("payload/entry.so")).unwrap(), b"\x7fELF-fake-bytes");
-        assert_eq!(fs::read(out.join("payload/assets/readme.txt")).unwrap(), b"hello mox");
+        assert_eq!(
+            fs::read(out.join("payload/entry.so")).unwrap(),
+            b"\x7fELF-fake-bytes"
+        );
+        assert_eq!(
+            fs::read(out.join("payload/assets/readme.txt")).unwrap(),
+            b"hello mox"
+        );
         assert!(out.join("manifest.json").is_file());
         assert!(out.join("signature").is_file());
-        assert!(!out.join("sneaky.txt").exists(), "非白名单顶级条目必须被跳过");
+        assert!(
+            !out.join("sneaky.txt").exists(),
+            "非白名单顶级条目必须被跳过"
+        );
         let _ = fs::remove_dir_all(&out);
         // 注：open_from_bytes_for_test 的公共临时目录不在此清理——
         // cargo test 并行执行时其他测试可能仍在读同一目录，删除会引入竞争。
@@ -713,7 +789,10 @@ mod tests {
         let pkg = MoxPackage::open_from_bytes_for_test(&bytes).unwrap();
         let out = tmp_dir("extract-symlink");
         pkg.extract_to(&out).unwrap();
-        assert!(out.join("payload/ok.bin").is_file(), "正常 payload 文件应解压");
+        assert!(
+            out.join("payload/ok.bin").is_file(),
+            "正常 payload 文件应解压"
+        );
         // 注意断言用 symlink_metadata（不跟随链接）：exists() 会 follow target，
         // 在真实系统上逃逸链接可能"存在"（指向 /etc/passwd）而误判。
         assert!(
@@ -760,7 +839,11 @@ mod tests {
   "type": "skill",
   "permissions": ["install_pkg","run_command"]
 }"#;
-        let bytes = build_mox(manifest, true, &[("payload/skill.json", skill_json.as_bytes())]);
+        let bytes = build_mox(
+            manifest,
+            true,
+            &[("payload/skill.json", skill_json.as_bytes())],
+        );
         let pkg = MoxPackage::open_from_bytes_for_test(&bytes).unwrap();
         let m = pkg.manifest().unwrap();
         assert_eq!(m.kind, "skill");

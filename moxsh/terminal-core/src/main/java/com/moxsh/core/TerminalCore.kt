@@ -20,6 +20,26 @@ class TerminalCore {
 
         /** Cell 字节布局：code(4) + fg(4) + bg(4) + attrs(2) = 16 字节。 */
         const val CELL_SIZE = 16
+
+        private val pasteBridge by lazy { TerminalCore() }
+
+        /**
+         * 按内核实现包装粘贴文本（?2004）。native 不可用时退化为等价的安全拼接：
+         * 剔除文本里的 ESC，防止粘贴内容夹带结束标记或控制序列。
+         */
+        fun wrapPaste(text: String, enabled: Boolean): ByteArray {
+            val bytes = try {
+                val buf = ByteArray(text.toByteArray(Charsets.UTF_8).size + 32)
+                val n = pasteBridge.nativePasteWrap(text, enabled, buf)
+                if (n > 1) buf.copyOf(n - 1) else null
+            } catch (_: UnsatisfiedLinkError) {
+                null
+            }
+            if (bytes != null) return bytes
+            val clean = text.filter { it != '\u001b' }
+            return if (enabled) "\u001b[200~$clean\u001b[201~".toByteArray(Charsets.UTF_8)
+            else clean.toByteArray(Charsets.UTF_8)
+        }
     }
 
     external fun nativeOpenPty(cmd: String, cols: Int, rows: Int): Long
@@ -36,6 +56,13 @@ class TerminalCore {
     external fun nativeCwd(sess: Long, buf: ByteArray): Int
     external fun nativeClipboardTake(sess: Long, buf: ByteArray): Int
     external fun nativeHyperlinkAt(sess: Long, absRow: Int, col: Int, buf: ByteArray): Int
+    /** 取走一个鼠标事件：int[5]={kind,button,modifiers,col,row}；无事件 null。 */
+    external fun nativeTakeMouseEvent(sess: Long): IntArray?
+    external fun nativeShellMarkCount(sess: Long): Int
+    /** int[4]={kind,exitCode,row,col}；exitCode=Int.MIN_VALUE 表示无退出码。 */
+    external fun nativeShellMarkAt(sess: Long, index: Int): IntArray?
+    /** 括号粘贴包裹（内核唯一实现），写入 buf，返回所需字节数（含 NUL）。 */
+    external fun nativePasteWrap(text: String, enabled: Boolean, buf: ByteArray): Int
     external fun nativeCastStart(sess: Long, path: String): Int
     external fun nativeCastStop(sess: Long): Int
     external fun nativeCastRecording(sess: Long): Int
@@ -46,6 +73,23 @@ class TerminalCore {
         val ptr = nativeOpenPty(command, cols, rows)
         return if (ptr != 0L) Session(this, ptr, command, cols, rows) else null
     }
+
+    /** SGR 1006 鼠标事件（内核解码后透传给 App，内核不解释点击意图）。 */
+    data class MouseEvent(
+        val kind: Int,      // 0=按下 1=抬起 2=移动/滚动
+        val button: Int,    // 0=左 1=中 2=右；滚动时为方向
+        val modifiers: Int, // 1=Shift 2=Alt 4=Ctrl
+        val col: Int,
+        val row: Int,
+    )
+
+    /** OSC 133 shell 集成标记（App 可做“点命令跳到输出”）。 */
+    data class ShellMark(
+        val kind: Char,
+        val exitCode: Int?,
+        val row: Int,
+        val col: Int,
+    )
 
     /** 单个终端会话的 Kotlin 句柄（多会话由调用方管理列表）。 */
     class Session(
@@ -108,6 +152,28 @@ class TerminalCore {
         fun hyperlinkAt(absRow: Int, col: Int): String? =
             readStringGetter { core.nativeHyperlinkAt(ptr, absRow, col, it) }
                 .takeIf { it.isNotEmpty() }
+
+        /** 取走一个已从 PTY 输出解码的鼠标事件（消费语义）；无事件返回 null。 */
+        fun takeMouseEvent(): MouseEvent? =
+            core.nativeTakeMouseEvent(ptr)?.let { a ->
+                if (a.size >= 5) MouseEvent(a[0], a[1], a[2], a[3], a[4]) else null
+            }
+
+        /** OSC 133 shell 集成标记（逐条读取，供 UI 做命令/输出分段导航）。 */
+        fun shellMarks(): List<ShellMark> {
+            val count = core.nativeShellMarkCount(ptr).coerceAtLeast(0)
+            return (0 until count).mapNotNull { i ->
+                core.nativeShellMarkAt(ptr, i)?.let { a ->
+                    if (a.size >= 4) {
+                        ShellMark(
+                            a[0].toChar(),
+                            a[1].takeIf { it != Int.MIN_VALUE },
+                            a[2], a[3],
+                        )
+                    } else null
+                }
+            }
+        }
 
         /** 开始 / 结束 asciinema v2 录制，返回 0 成功。 */
         fun startCast(path: String): Int = core.nativeCastStart(ptr, path)

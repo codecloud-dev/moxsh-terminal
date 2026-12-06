@@ -25,7 +25,7 @@ moxsh 有两套插件体系：
 ```text
 my-plugin.mox
 ├── manifest.json      # 元数据（必填）
-├── signature          # HMAC-SHA256 签名（hex 小写）
+├── signature          # Ed25519 签名（64 字节签名的 hex 小写）
 └── payload/           # 实际内容
     └── ...
 ```
@@ -171,15 +171,20 @@ hello/
 
 ### ② 签名
 
-`.mox` 使用 HMAC-SHA256 对 `manifest.json` 的原始字节签名，签名结果（hex 小写）存为 `signature` 文件：
+`.mox` 使用 Ed25519 对 `manifest.json` 的原始字节签名，签名结果（64 字节，hex 小写）存为 `signature` 文件：
 
 ```bash
 cd hello
-openssl dgst -sha256 -hmac "你的签名密钥" manifest.json \
-  | awk '{print $2}' > signature
+# 生成签名密钥对（私钥自行保管，不进仓库）
+openssl genpkey -algorithm ED25519 -out signing.pem
+# 对 manifest 原始字节签名，转成 hex 小写写入 signature
+openssl pkey -in signing.pem -sign -out signature.bin manifest.json
+xxd -p -c 64 signature.bin | tr -d '\n' > signature
+# 取公钥 raw 32 字节 hex（注入宿主构建）
+openssl pkey -in signing.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64
 ```
 
-> 开发期使用与宿主一致的官方测试密钥即可通过验签；验签密钥**不再硬编码在库源码**里，而是由构建注入：CI 设置环境变量 `MOX_STORE_SECRET`（或本地 `local.properties` 的 `MOX_STORE_SECRET`），经 `BuildConfig.MOX_STORE_SECRET` 暴露给 `StoreRepository.install`（详见 `plugin-store/build.gradle.kts`）。未注入时回退为开发期占位常量。**正式发布必须在 CI 注入真实签名密钥**，切勿把生产密钥提交进仓库；第三方正式分发请使用你自己的密钥并在发布渠道说明，避免被他人冒签。
+> 验签公钥**不硬编码在库源码**里，而是由构建注入：CI 设置 `MOX_STORE_PUBLIC_KEY`（或本地 `local.properties` 同名项），经 `BuildConfig.MOX_STORE_PUBLIC_KEY` 暴露给安装链路。未注入时回退为开发期公钥；release 构建在守卫处直接失败。签名私钥不进入 APK，第三方分发请使用自己的密钥对并在发布渠道说明，避免被他人冒签。
 
 ### ③ 打 tar 包
 
@@ -272,7 +277,7 @@ GET <base>/pkg/<id>.mox      # 包文件
 ## 常见问题
 
 **安装提示"验签失败"？**
-`signature` 必须是对 `manifest.json` 原始字节（不是重新格式化后的 JSON）做 HMAC-SHA256 的 hex 小写。重新格式化 manifest 会让签名失效，需要重签。
+`signature` 必须是对 `manifest.json` 原始字节（不是重新格式化后的 JSON）做 Ed25519 签名后的 hex 小写。重新格式化 manifest 会让签名失效，需要重签。
 
 **商店里看不到我的包？**
 检查文件是否在 `/sdcard/Download/moxsh-store/` 且扩展名是 `.mox`；manifest 不合法的包会被商店静默跳过。

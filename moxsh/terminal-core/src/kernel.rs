@@ -15,17 +15,17 @@ pub const KERNEL_VERSION: &str = "1.2.0";
 
 /// 终端仿真能力项。每一项都是本 crate 内真实实现的能力，不是计划项。
 pub const CAPABILITIES: &[&str] = &[
-    "vt100-ansi-xterm",       // parser.rs：CSI / OSC / DECSET / DECRST 状态机
-    "alt-screen",             // screen.rs：主/备用缓冲区
-    "scrollback-ring",        // ring.rs：有界回滚
-    "256-color",              // renderer.rs：6x6x6 色立方 + 灰阶
-    "wide-char",              // screen.rs：CJK 宽字符占位
-    "osc7-cwd",               // 终端当前目录上报
-    "osc52-clipboard",        // 剪贴板写入
-    "osc8-hyperlink",         // 超链接
-    "pty-session",            // pty.rs：伪终端会话
-    "cast-replay",            // cast.rs：asciinema v2 离线回放
-    "c-abi",                  // lib.rs：C-ABI 句柄边界
+    "vt100-ansi-xterm", // parser.rs：CSI / OSC / DECSET / DECRST 状态机
+    "alt-screen",       // screen.rs：主/备用缓冲区
+    "scrollback-ring",  // ring.rs：有界回滚
+    "256-color",        // renderer.rs：6x6x6 色立方 + 灰阶
+    "wide-char",        // screen.rs：CJK 宽字符占位
+    "osc7-cwd",         // 终端当前目录上报
+    "osc52-clipboard",  // 剪贴板写入
+    "osc8-hyperlink",   // 超链接
+    "pty-session",      // pty.rs：伪终端会话
+    "cast-replay",      // cast.rs：asciinema v2 离线回放
+    "c-abi",            // lib.rs：C-ABI 句柄边界
 ];
 
 /// 自研内核身份描述（供 JNI 展示 / 诊断，纯静态文本）。
@@ -57,7 +57,10 @@ mod tests {
         let s = identity();
         assert!(s.contains(KERNEL_VERSION), "identity 应含版本号: {s}");
         assert!(s.contains("clean-room"), "identity 应声明 clean-room: {s}");
-        assert!(s.contains("no termux terminal-emulator code"), "应明确不衍生 Termux 终端代码: {s}");
+        assert!(
+            s.contains("no termux terminal-emulator code"),
+            "应明确不衍生 Termux 终端代码: {s}"
+        );
     }
 
     #[test]
@@ -70,9 +73,18 @@ mod tests {
 
     #[test]
     fn core_capabilities_are_declared() {
-        for c in ["vt100-ansi-xterm", "alt-screen", "scrollback-ring", "pty-session", "cast-replay"] {
+        for c in [
+            "vt100-ansi-xterm",
+            "alt-screen",
+            "scrollback-ring",
+            "pty-session",
+            "cast-replay",
+        ] {
             assert!(has_capability(c), "缺少核心能力: {c}");
         }
-        assert!(!has_capability("not-implemented"), "未知能力不得误报为已实现");
+        assert!(
+            !has_capability("not-implemented"),
+            "未知能力不得误报为已实现"
+        );
     }
 }

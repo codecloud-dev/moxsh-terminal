@@ -2,7 +2,7 @@
 name = "moxsh-terminal-core"
 version = "1.2.0"
 edition = "2021"
-description = "moxsh 终端内核：Rust 全包实现（PTY/VT 解析/屏幕/回滚/IPC/包管理/兼容层），零外部依赖，通过 cdylib 暴露 C-ABI 供 Kotlin/JNI 调用。"
+description = "moxsh 终端内核：Rust 全包实现（PTY/VT 解析/屏幕/回滚/IPC/包管理/兼容层），少量固定依赖，通过 cdylib 暴露 C-ABI 供 Kotlin/JNI 调用。"
 
 [lib]
 name = "moxshcore"
@@ -11,7 +11,7 @@ name = "moxshcore"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# 只依赖 libc：所有内存安全敏感逻辑均在 Rust 内自研，避免外部 crate 在 NDK target 下的编译不确定性。
+# 内存安全敏感逻辑在 Rust 内自研；公钥密码学使用经过审计的实现，避免手写密码学。
 # 版本全部用 "=x.y.z" 精确锁定（与 Cargo.lock 双保险）：上游小版本更新不会意外改变 CI 构建输入。
 libc = "=0.2.191"
 # .mox 包归档解压/打包（moxpkg.rs）。两 crate 均纯 Rust（flate2 默认
@@ -19,6 +19,8 @@ libc = "=0.2.191"
 # tar/flate2，不引 thiserror/reqwest/sha2 等，校验复用 crypto::sha256）。
 tar = "=0.4.46"
 flate2 = "=1.1.11"
+# 非对称签名验签（Ed25519）：使用经过审计的实现，避免手写公钥密码学。
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"] }
 
 # 构建脚本依赖：cc 用于在 Android 目标下把 cpp/bridge.cpp 与 arch/neon.s 编入 cdylib（见 build.rs）。
 [build-dependencies]

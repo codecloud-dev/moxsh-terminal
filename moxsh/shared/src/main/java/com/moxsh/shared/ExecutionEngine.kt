@@ -196,16 +196,20 @@ object ExecutionEngine {
         sessions[id]?.injectOutput(bytes) == 0
 
     /**
-     * 粘贴文本到会话：若程序开启括号粘贴(?2004)，用 `ESC[200~ ... ESC[201~` 包裹，
-     * 避免 vim/less 等把粘贴内容误判为逐字符快捷键（文心 full1:747 括号粘贴缺口）。
+     * 粘贴文本到会话：括号包裹规则由内核 Writer 套壳统一提供（含 ESC 过滤），
+     * 避免 vim/less 等把粘贴内容误判为逐字符快捷键，也防止粘贴文本夹带控制序列。
      */
     fun paste(id: Long, text: String) {
         if (text.isEmpty()) return
-        val payload = if (sessions[id]?.wantsBracketedPaste() == true) {
-            "\u001b[200~" + text + "\u001b[201~"
-        } else text
-        write(id, payload.toByteArray(Charsets.UTF_8))
+        val payload = TerminalCore.wrapPaste(text, sessions[id]?.wantsBracketedPaste() == true)
+        write(id, payload)
     }
+
+    /** 取走一个鼠标事件（App 输入层消费；内核只解码不解释）。 */
+    fun takeMouseEvent(id: Long): TerminalCore.MouseEvent? = sessions[id]?.takeMouseEvent()
+
+    /** OSC 133 shell 集成标记（供命令/输出分段导航）。 */
+    fun shellMarks(id: Long): List<TerminalCore.ShellMark> = sessions[id]?.shellMarks().orEmpty()
 
     /**
      * 复制绝对行 [startRow, startRow+count) 的单元格到 [out]。

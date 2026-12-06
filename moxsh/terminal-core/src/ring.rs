@@ -49,7 +49,11 @@ impl<T> RingBuffer<T> {
     /// 按逻辑索引（0=最老）取项。
     /// P3：越界直接断言（契约编码进实现，调用方误用即 panic 而非 UB）。
     pub fn get(&self, idx: usize) -> &T {
-        assert!(idx < self.len, "ring index {idx} out of range (len={})", self.len);
+        assert!(
+            idx < self.len,
+            "ring index {idx} out of range (len={})",
+            self.len
+        );
         let i = if self.len < self.cap {
             idx
         } else {
@@ -150,7 +154,11 @@ impl OverflowBuffer {
             }
             let area = self.map.as_ref().unwrap();
             unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), area.ptr.add(self.written), data.len());
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    area.ptr.add(self.written),
+                    data.len(),
+                );
             }
             self.written = end;
         } else {
@@ -179,7 +187,8 @@ impl OverflowBuffer {
     /// 刷盘（低频调用：会话空闲/切后台时由上层触发；内核页缓存本就异步回写）。
     pub fn sync(&self) -> io::Result<()> {
         if let Some(area) = &self.map {
-            if unsafe { libc::msync(area.ptr as *mut libc::c_void, area.len, libc::MS_ASYNC) } != 0 {
+            if unsafe { libc::msync(area.ptr as *mut libc::c_void, area.len, libc::MS_ASYNC) } != 0
+            {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -252,7 +261,8 @@ mod tests {
 
     #[test]
     fn overflow_buffer_mem_only() {
-        let mut b = OverflowBuffer::new(1024, std::env::temp_dir().join("moxsh-ring-test-mem")).unwrap();
+        let mut b =
+            OverflowBuffer::new(1024, std::env::temp_dir().join("moxsh-ring-test-mem")).unwrap();
         b.push(b"hello world").unwrap();
         let mut out = [0u8; 5];
         assert_eq!(b.read_at(6, &mut out).unwrap(), 5);

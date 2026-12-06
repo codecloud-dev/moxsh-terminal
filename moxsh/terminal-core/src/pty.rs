@@ -40,7 +40,9 @@ impl Pty {
         // 仅影响 master 的 open file description；子进程的 slave 不受影响。
         {
             let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
-            if flags < 0 || unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            if flags < 0
+                || unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
                 let e = io::Error::last_os_error();
                 unsafe { libc::close(master) };
                 return Err(e);
@@ -52,7 +54,11 @@ impl Pty {
         // 改用可重入的 ptsname_r，从根上消除竞态。
         let mut slave_buf = [0u8; 128];
         let prc = unsafe {
-            libc::ptsname_r(master, slave_buf.as_mut_ptr() as *mut c_char, slave_buf.len())
+            libc::ptsname_r(
+                master,
+                slave_buf.as_mut_ptr() as *mut c_char,
+                slave_buf.len(),
+            )
         };
         if prc != 0 {
             let e = io::Error::from_raw_os_error(prc);
@@ -112,11 +118,7 @@ impl Pty {
                 let term = CString::new("TERM=xterm-256color").unwrap();
                 // 追加到 environ（复制到新的 null 结尾数组）
                 let env = build_environ(&term);
-                libc::execve(
-                    arg_ptrs[0],
-                    arg_ptrs.as_ptr(),
-                    env.as_ptr(),
-                );
+                libc::execve(arg_ptrs[0], arg_ptrs.as_ptr(), env.as_ptr());
                 libc::_exit(127);
             }
         }
@@ -148,13 +150,8 @@ impl Pty {
 
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            let n = unsafe {
-                libc::read(
-                    self.master_fd,
-                    buf.as_mut_ptr() as *mut c_void,
-                    buf.len(),
-                )
-            };
+            let n =
+                unsafe { libc::read(self.master_fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
             if n < 0 {
                 let e = io::Error::last_os_error();
                 // 信号打断（典型：moxsh_resize 向子进程发 SIGWINCH 时，读取线程
@@ -207,8 +204,7 @@ impl Pty {
                             events: libc::POLLOUT,
                             revents: 0,
                         };
-                        let remain =
-                            deadline.saturating_duration_since(std::time::Instant::now());
+                        let remain = deadline.saturating_duration_since(std::time::Instant::now());
                         let rc = unsafe {
                             libc::poll(
                                 &mut pfd as *mut libc::pollfd,
@@ -278,7 +274,9 @@ impl Drop for Pty {
                         let hard_deadline =
                             std::time::Instant::now() + std::time::Duration::from_millis(100);
                         while std::time::Instant::now() < hard_deadline {
-                            if libc::waitpid(self.pid, &mut status as *mut c_int, libc::WNOHANG) != 0 {
+                            if libc::waitpid(self.pid, &mut status as *mut c_int, libc::WNOHANG)
+                                != 0
+                            {
                                 break;
                             }
                             std::thread::sleep(std::time::Duration::from_millis(10));

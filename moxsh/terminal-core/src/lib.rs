@@ -9,22 +9,31 @@
 // 使"哪些行在做不安全操作"一目了然（FFI 边界可读性/可审计性）。
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod aesgcm;
 pub mod arch;
 /// 会话录制 / 回放：asciinema v2 `.cast` 兼容（零依赖手写 JSONL）。
 pub mod cast;
 pub mod compat;
 pub mod crypto;
+/// Ed25519 非对称签名（包验签 / SSH 密钥派生共用）。
+pub mod ed25519;
+pub mod ipc;
 /// 内核身份与能力清单（自研 clean-room 声明，JNI 侧可核对）。
 pub mod kernel;
-pub mod ipc;
 pub mod moxpkg;
 pub mod parser;
+/// 括号粘贴 Writer 装饰器（C-ABI 与 Kotlin 共用同一套包裹规则）。
+pub mod paste;
 pub mod pkgmgr;
+/// 产品功能核心逻辑（P0/P1/P2，无 UI、无外部服务）。
+pub mod product;
 pub mod pty;
 pub mod renderer;
 pub mod ring;
 pub mod screen;
 pub mod session;
+/// SSH 远程主机核心逻辑（主机/转发/known_hosts/Ed25519 密钥管理）。
+pub mod ssh;
 
 use std::os::raw::{c_char, c_int};
 
@@ -82,14 +91,14 @@ fn clamp_dims(cols: c_int, rows: c_int) -> (u32, u32) {
 unsafe fn read_opt_cstr(p: *const c_char) -> Option<String> {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if p.is_null() {
-        return None;
+        if p.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(p)
+            .to_str()
+            .ok()
+            .map(|s| s.to_string())
     }
-    std::ffi::CStr::from_ptr(p)
-        .to_str()
-        .ok()
-        .map(|s| s.to_string())
-}
 }
 
 /// 把字符串写入调用方缓冲（截断防护）。
@@ -99,15 +108,15 @@ unsafe fn read_opt_cstr(p: *const c_char) -> Option<String> {
 unsafe fn write_cstr_buf(out: *mut c_char, cap: usize, s: &str) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    let need = s.len() + 1; // 含 NUL
-    if out.is_null() || cap < need {
-        return 0; // 0 = 缓冲不足，Kotlin 扩容重试
+        let need = s.len() + 1; // 含 NUL
+        if out.is_null() || cap < need {
+            return 0; // 0 = 缓冲不足，Kotlin 扩容重试
+        }
+        let slice = std::slice::from_raw_parts_mut(out as *mut u8, cap);
+        slice[..s.len()].copy_from_slice(s.as_bytes());
+        slice[s.len()] = 0;
+        need as c_int
     }
-    let slice = std::slice::from_raw_parts_mut(out as *mut u8, cap);
-    slice[..s.len()].copy_from_slice(s.as_bytes());
-    slice[s.len()] = 0;
-    need as c_int
-}
 }
 
 /// 打开一个 PTY 会话并执行 `cmd`（UTF-8，以 NUL 结尾）。
@@ -125,7 +134,10 @@ pub unsafe extern "C" fn moxsh_open_pty(
 ) -> *mut TerminalSession {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 空指针。
-    ffi_guard_ex(move || unsafe { moxsh_open_pty_impl(cmd, cols, rows) }, std::ptr::null_mut())
+    ffi_guard_ex(
+        move || unsafe { moxsh_open_pty_impl(cmd, cols, rows) },
+        std::ptr::null_mut(),
+    )
 }
 
 unsafe extern "C" fn moxsh_open_pty_impl(
@@ -135,20 +147,20 @@ unsafe extern "C" fn moxsh_open_pty_impl(
 ) -> *mut TerminalSession {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    // P1 修复：cmd 判空（null 直接 CStr::from_ptr 是 UB）。
-    if cmd.is_null() {
-        return std::ptr::null_mut();
+        // P1 修复：cmd 判空（null 直接 CStr::from_ptr 是 UB）。
+        if cmd.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(cmd) = std::ffi::CStr::from_ptr(cmd).to_str() else {
+            return std::ptr::null_mut();
+        };
+        // P0 修复：尺寸统一经 clamp_dims（0 → rows-1 下溢；负数 as u32 → OOM abort）。
+        let (cols, rows) = clamp_dims(cols, rows);
+        match TerminalSession::spawn(cmd, cols, rows) {
+            Ok(s) => Box::into_raw(Box::new(s)),
+            Err(_) => std::ptr::null_mut(),
+        }
     }
-    let Ok(cmd) = std::ffi::CStr::from_ptr(cmd).to_str() else {
-        return std::ptr::null_mut();
-    };
-    // P0 修复：尺寸统一经 clamp_dims（0 → rows-1 下溢；负数 as u32 → OOM abort）。
-    let (cols, rows) = clamp_dims(cols, rows);
-    match TerminalSession::spawn(cmd, cols, rows) {
-        Ok(s) => Box::into_raw(Box::new(s)),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
 }
 
 /// 从 PTY 读取至多 `len` 字节到 `buf`，并喂给 VT 解析器更新屏幕状态。
@@ -157,11 +169,7 @@ unsafe extern "C" fn moxsh_open_pty_impl(
 /// # Safety
 /// `sess` 必须来自 [`moxsh_open_pty`] 且未被释放；`buf` 指向至少 `len` 字节。
 #[no_mangle]
-pub unsafe extern "C" fn moxsh_pump(
-    sess: *mut TerminalSession,
-    buf: *mut u8,
-    len: usize,
-) -> isize {
+pub unsafe extern "C" fn moxsh_pump(sess: *mut TerminalSession, buf: *mut u8, len: usize) -> isize {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 -1。
     ffi_guard_ex(move || unsafe { moxsh_pump_impl(sess, buf, len) }, -1)
@@ -174,20 +182,20 @@ unsafe extern "C" fn moxsh_pump_impl(
 ) -> isize {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if sess.is_null() || buf.is_null() {
-        return -1;
+        if sess.is_null() || buf.is_null() {
+            return -1;
+        }
+        let slice = std::slice::from_raw_parts_mut(buf, len);
+        match (*sess).pump_into(slice) {
+            Ok(n) => n as isize,
+            // 新契约：-2 = 暂无数据（master 非阻塞 EAGAIN）。调用方应继续循环，
+            // 不得当作 EOF/错误处理。
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => -2,
+            // 子进程退出后的 EIO 已在 Pty::read 层折叠为干净 EOF（Ok(0)），
+            // 这里只剩真实 IO 错误。
+            Err(_) => -1,
+        }
     }
-    let slice = std::slice::from_raw_parts_mut(buf, len);
-    match (*sess).pump_into(slice) {
-        Ok(n) => n as isize,
-        // 新契约：-2 = 暂无数据（master 非阻塞 EAGAIN）。调用方应继续循环，
-        // 不得当作 EOF/错误处理。
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => -2,
-        // 子进程退出后的 EIO 已在 Pty::read 层折叠为干净 EOF（Ok(0)），
-        // 这里只剩真实 IO 错误。
-        Err(_) => -1,
-    }
-}
 }
 
 /// 向 PTY 写入 `len` 字节（通常是从键盘/IME 来的输入或控制序列）。
@@ -212,15 +220,15 @@ unsafe extern "C" fn moxsh_write_impl(
 ) -> isize {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if sess.is_null() || buf.is_null() {
-        return -1;
+        if sess.is_null() || buf.is_null() {
+            return -1;
+        }
+        let slice = std::slice::from_raw_parts(buf, len);
+        match (*sess).write(slice) {
+            Ok(n) => n as isize,
+            Err(_) => -1,
+        }
     }
-    let slice = std::slice::from_raw_parts(buf, len);
-    match (*sess).write(slice) {
-        Ok(n) => n as isize,
-        Err(_) => -1,
-    }
-}
 }
 
 /// 更新窗口尺寸（SIGWINCH 由内部处理）。
@@ -235,7 +243,10 @@ pub unsafe extern "C" fn moxsh_resize(
 ) -> c_int {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(move || unsafe { moxsh_resize_impl(sess, cols, rows) }, MOXSH_ERR_PANIC)
+    ffi_guard_ex(
+        move || unsafe { moxsh_resize_impl(sess, cols, rows) },
+        MOXSH_ERR_PANIC,
+    )
 }
 
 unsafe extern "C" fn moxsh_resize_impl(
@@ -245,18 +256,18 @@ unsafe extern "C" fn moxsh_resize_impl(
 ) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if sess.is_null() {
-        return -1;
+        if sess.is_null() {
+            return -1;
+        }
+        // P0 修复：与 moxsh_open_pty 共用 size 钳制。此前 moxsh_resize 直接
+        // `cols as u32 / rows as u32`，rows=0 → Screen::resize 的 rows-1 下溢
+        // （实测 SIGABRT）；负数 → 天文数字分配 OOM。统一收敛到安全范围。
+        let (cols, rows) = clamp_dims(cols, rows);
+        match (*sess).resize(cols, rows) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
     }
-    // P0 修复：与 moxsh_open_pty 共用 size 钳制。此前 moxsh_resize 直接
-    // `cols as u32 / rows as u32`，rows=0 → Screen::resize 的 rows-1 下溢
-    // （实测 SIGABRT）；负数 → 天文数字分配 OOM。统一收敛到安全范围。
-    let (cols, rows) = clamp_dims(cols, rows);
-    match (*sess).resize(cols, rows) {
-        Ok(()) => 0,
-        Err(_) => -1,
-    }
-}
 }
 
 /// 释放会话（关闭 PTY、回收子进程、释放缓冲）。
@@ -273,10 +284,10 @@ pub unsafe extern "C" fn moxsh_close(sess: *mut TerminalSession) {
 unsafe extern "C" fn moxsh_close_impl(sess: *mut TerminalSession) {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if !sess.is_null() {
-        drop(Box::from_raw(sess));
+        if !sess.is_null() {
+            drop(Box::from_raw(sess));
+        }
     }
-}
 }
 
 /// 非阻塞轮询会话子进程的退出状态（WNOHANG 收割，绝不挂起调用方）。
@@ -289,20 +300,23 @@ unsafe extern "C" fn moxsh_close_impl(sess: *mut TerminalSession) {
 #[no_mangle]
 pub unsafe extern "C" fn moxsh_session_exit_status(sess: *mut TerminalSession) -> c_int {
     // P3 panic 屏障：C-ABI 入口禁止 unwind，异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(move || unsafe { moxsh_session_exit_status_impl(sess) }, MOXSH_ERR_PANIC)
+    ffi_guard_ex(
+        move || unsafe { moxsh_session_exit_status_impl(sess) },
+        MOXSH_ERR_PANIC,
+    )
 }
 
 unsafe extern "C" fn moxsh_session_exit_status_impl(sess: *mut TerminalSession) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if sess.is_null() {
-        return -2;
+        if sess.is_null() {
+            return -2;
+        }
+        match (*sess).poll_exit() {
+            Some(code) => code as c_int,
+            None => -1,
+        }
     }
-    match (*sess).poll_exit() {
-        Some(code) => code as c_int,
-        None => -1,
-    }
-}
 }
 
 /// 返回屏幕可见行数。
@@ -313,17 +327,20 @@ unsafe extern "C" fn moxsh_session_exit_status_impl(sess: *mut TerminalSession) 
 pub unsafe extern "C" fn moxsh_screen_rows(sess: *mut TerminalSession) -> c_int {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(move || unsafe { moxsh_screen_rows_impl(sess) }, MOXSH_ERR_PANIC)
+    ffi_guard_ex(
+        move || unsafe { moxsh_screen_rows_impl(sess) },
+        MOXSH_ERR_PANIC,
+    )
 }
 
 unsafe extern "C" fn moxsh_screen_rows_impl(sess: *mut TerminalSession) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if sess.is_null() {
-        return 0;
+        if sess.is_null() {
+            return 0;
+        }
+        (*sess).rows() as c_int
     }
-    (*sess).rows() as c_int
-}
 }
 
 /// 返回屏幕列数。
@@ -334,17 +351,20 @@ unsafe extern "C" fn moxsh_screen_rows_impl(sess: *mut TerminalSession) -> c_int
 pub unsafe extern "C" fn moxsh_screen_cols(sess: *mut TerminalSession) -> c_int {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(move || unsafe { moxsh_screen_cols_impl(sess) }, MOXSH_ERR_PANIC)
+    ffi_guard_ex(
+        move || unsafe { moxsh_screen_cols_impl(sess) },
+        MOXSH_ERR_PANIC,
+    )
 }
 
 unsafe extern "C" fn moxsh_screen_cols_impl(sess: *mut TerminalSession) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if sess.is_null() {
-        return 0;
+        if sess.is_null() {
+            return 0;
+        }
+        (*sess).cols() as c_int
     }
-    (*sess).cols() as c_int
-}
 }
 
 /// 返回总行数（可见 + 历史回滚）。
@@ -355,17 +375,20 @@ unsafe extern "C" fn moxsh_screen_cols_impl(sess: *mut TerminalSession) -> c_int
 pub unsafe extern "C" fn moxsh_total_rows(sess: *mut TerminalSession) -> c_int {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(move || unsafe { moxsh_total_rows_impl(sess) }, MOXSH_ERR_PANIC)
+    ffi_guard_ex(
+        move || unsafe { moxsh_total_rows_impl(sess) },
+        MOXSH_ERR_PANIC,
+    )
 }
 
 unsafe extern "C" fn moxsh_total_rows_impl(sess: *mut TerminalSession) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if sess.is_null() {
-        return 0;
+        if sess.is_null() {
+            return 0;
+        }
+        (*sess).total_rows() as c_int
     }
-    (*sess).total_rows() as c_int
-}
 }
 
 /// 把绝对行 [start_row, start_row+count) 的单元格复制到 `buf`
@@ -383,7 +406,10 @@ pub unsafe extern "C" fn moxsh_copy_cells(
 ) -> c_int {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(move || unsafe { moxsh_copy_cells_impl(sess, start_row, count, buf, buflen) }, MOXSH_ERR_PANIC)
+    ffi_guard_ex(
+        move || unsafe { moxsh_copy_cells_impl(sess, start_row, count, buf, buflen) },
+        MOXSH_ERR_PANIC,
+    )
 }
 
 unsafe extern "C" fn moxsh_copy_cells_impl(
@@ -395,15 +421,15 @@ unsafe extern "C" fn moxsh_copy_cells_impl(
 ) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if sess.is_null() || buf.is_null() {
-        return -1;
+        if sess.is_null() || buf.is_null() {
+            return -1;
+        }
+        let slice = std::slice::from_raw_parts_mut(buf, buflen);
+        (*sess).copy_cells(start_row as usize, count as usize, slice);
+        // 返回实际能覆盖的行数（用于 Kotlin 端边界判断）
+        let stride = (*sess).cols() * 16;
+        ((buflen / stride) as c_int).min(count)
     }
-    let slice = std::slice::from_raw_parts_mut(buf, buflen);
-    (*sess).copy_cells(start_row as usize, count as usize, slice);
-    // 返回实际能覆盖的行数（用于 Kotlin 端边界判断）
-    let stride = (*sess).cols() * 16;
-    ((buflen / stride) as c_int).min(count)
-}
 }
 
 // ============ 输入状态 / OSC 数据 C-ABI（full1:747/750：内核→UI 上报） ============
@@ -490,6 +516,117 @@ pub unsafe extern "C" fn moxsh_hyperlink_at(
     })
 }
 
+/// 按括号粘贴模式包装文本，供 Kotlin 粘贴入口复用内核唯一实现。
+/// 返回所需字节数（含 NUL）；0 = 缓冲不足 / 参数非法。
+///
+/// # Safety
+/// `text` 须指向合法 NUL 结尾的 UTF-8 字符串；`out` 指向至少 `cap` 字节可写内存或 null。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_paste_wrap(
+    text: *const c_char,
+    enabled: c_int,
+    out: *mut c_char,
+    cap: usize,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        let Some(text) = read_opt_cstr(text) else {
+            return 0;
+        };
+        let wrapped = paste::wrap_paste(&text, enabled != 0);
+        let s = match std::str::from_utf8(&wrapped) {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        write_cstr_buf(out, cap, s)
+    })
+}
+
+/// 取走一个 SGR 1006 鼠标事件（消费语义），透传给 App 输入层。
+/// 五个 out 指针均须可写；返回 1=取到事件，0=无事件/空会话。
+///
+/// # Safety
+/// 各 out 指针非 null 且指向至少 1 个 i32 的可写内存。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_take_mouse_event(
+    sess: *mut TerminalSession,
+    out_kind: *mut c_int,
+    out_button: *mut c_int,
+    out_modifiers: *mut c_int,
+    out_col: *mut c_int,
+    out_row: *mut c_int,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null()
+            || out_kind.is_null()
+            || out_button.is_null()
+            || out_modifiers.is_null()
+            || out_col.is_null()
+            || out_row.is_null()
+        {
+            return 0;
+        }
+        match (*sess).take_mouse_event() {
+            Some(ev) => {
+                *out_kind = ev.kind as c_int;
+                *out_button = ev.button as c_int;
+                *out_modifiers = ev.modifiers as c_int;
+                *out_col = ev.col as c_int;
+                *out_row = ev.row as c_int;
+                1
+            }
+            None => 0,
+        }
+    })
+}
+
+/// OSC 133 shell 集成标记数量；空会话返回 0。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_shell_mark_count(sess: *mut TerminalSession) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null() {
+            return 0;
+        }
+        (*sess).shell_mark_count().min(c_int::MAX as usize) as c_int
+    })
+}
+
+/// 读取第 `index` 条 OSC 133 标记。返回 1=成功，0=越界/空会话。
+/// out_exit_code 为 `i32::MIN` 表示无退出码（A/B/C 标记）。
+///
+/// # Safety
+/// 四个 out 指针均须非 null 且指向至少 1 个 i32 的可写内存。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_shell_mark_at(
+    sess: *mut TerminalSession,
+    index: c_int,
+    out_kind: *mut c_int,
+    out_exit_code: *mut c_int,
+    out_row: *mut c_int,
+    out_col: *mut c_int,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if sess.is_null()
+            || index < 0
+            || out_kind.is_null()
+            || out_exit_code.is_null()
+            || out_row.is_null()
+            || out_col.is_null()
+        {
+            return 0;
+        }
+        match (*sess).shell_mark(index as usize) {
+            Some(m) => {
+                *out_kind = m.kind as c_int;
+                *out_exit_code = m.exit_code.unwrap_or(c_int::MIN);
+                *out_row = m.row.min(c_int::MAX as usize) as c_int;
+                *out_col = m.col.min(c_int::MAX as usize) as c_int;
+                1
+            }
+            None => 0,
+        }
+    })
+}
+
 /// 开始把会话输出/输入/resize 录制为 asciinema v2 `.cast`。返回 0 成功，-1 参数非法。
 ///
 /// # Safety
@@ -505,7 +642,11 @@ pub unsafe extern "C" fn moxsh_cast_start(
         }
         match read_opt_cstr(path) {
             Some(p) if !p.is_empty() => {
-                if (*sess).start_cast(&p).is_ok() { 0 } else { -1 }
+                if (*sess).start_cast(&p).is_ok() {
+                    0
+                } else {
+                    -1
+                }
             }
             _ => -1,
         }
@@ -519,7 +660,11 @@ pub unsafe extern "C" fn moxsh_cast_stop(sess: *mut TerminalSession) -> c_int {
         if sess.is_null() {
             return -1;
         }
-        if (*sess).stop_cast().is_ok() { 0 } else { -1 }
+        if (*sess).stop_cast().is_ok() {
+            0
+        } else {
+            -1
+        }
     })
 }
 
@@ -527,7 +672,13 @@ pub unsafe extern "C" fn moxsh_cast_stop(sess: *mut TerminalSession) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn moxsh_cast_recording(sess: *mut TerminalSession) -> c_int {
     ffi_guard(|| unsafe {
-        if sess.is_null() { 0 } else if (*sess).cast_recording() { 1 } else { 0 }
+        if sess.is_null() {
+            0
+        } else if (*sess).cast_recording() {
+            1
+        } else {
+            0
+        }
     })
 }
 
@@ -545,7 +696,11 @@ pub unsafe extern "C" fn moxsh_inject_output(
         if sess.is_null() || (buf.is_null() && len > 0) {
             return -1;
         }
-        let bytes = if len == 0 { &[][..] } else { std::slice::from_raw_parts(buf, len) };
+        let bytes = if len == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(buf, len)
+        };
         (*sess).inject_output(bytes);
         0
     })
@@ -573,7 +728,10 @@ pub unsafe extern "C" fn moxsh_mox_open(
 ) -> c_int {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(move || unsafe { moxsh_mox_open_impl(path, out_handle) }, MOXSH_ERR_PANIC)
+    ffi_guard_ex(
+        move || unsafe { moxsh_mox_open_impl(path, out_handle) },
+        MOXSH_ERR_PANIC,
+    )
 }
 
 unsafe extern "C" fn moxsh_mox_open_impl(
@@ -582,20 +740,20 @@ unsafe extern "C" fn moxsh_mox_open_impl(
 ) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    let Some(path) = read_opt_cstr(path) else {
-        return -1;
-    };
-    if out_handle.is_null() {
-        return -1;
-    }
-    match moxpkg::MoxPackage::open(std::path::Path::new(&path)) {
-        Ok(pkg) => {
-            *out_handle = Box::into_raw(Box::new(pkg));
-            0
+        let Some(path) = read_opt_cstr(path) else {
+            return -1;
+        };
+        if out_handle.is_null() {
+            return -1;
         }
-        Err(e) => e.to_code(),
+        match moxpkg::MoxPackage::open(std::path::Path::new(&path)) {
+            Ok(pkg) => {
+                *out_handle = Box::into_raw(Box::new(pkg));
+                0
+            }
+            Err(e) => e.to_code(),
+        }
     }
-}
 }
 
 /// 验签（HMAC-SHA256(secret, manifest 原始字节)，复用 crypto.rs）。
@@ -610,7 +768,10 @@ pub unsafe extern "C" fn moxsh_mox_verify(
 ) -> c_int {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(move || unsafe { moxsh_mox_verify_impl(handle, secret) }, MOXSH_ERR_PANIC)
+    ffi_guard_ex(
+        move || unsafe { moxsh_mox_verify_impl(handle, secret) },
+        MOXSH_ERR_PANIC,
+    )
 }
 
 unsafe extern "C" fn moxsh_mox_verify_impl(
@@ -619,18 +780,57 @@ unsafe extern "C" fn moxsh_mox_verify_impl(
 ) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if handle.is_null() {
-        return -1;
-    }
-    let Some(secret) = read_opt_cstr(secret) else {
-        return -1;
-    };
-    match (*handle).verify(secret.as_bytes()) {
-        Ok(true) => 0,
-        Ok(false) => -5,
-        Err(e) => e.to_code(),
+        if handle.is_null() {
+            return -1;
+        }
+        let Some(secret) = read_opt_cstr(secret) else {
+            return -1;
+        };
+        match (*handle).verify(secret.as_bytes()) {
+            Ok(true) => 0,
+            Ok(false) => -5,
+            Err(e) => e.to_code(),
+        }
     }
 }
+
+/// Ed25519 公钥验签（推荐入口）：公钥以 64 位 hex 传入，APK 内不持有私钥/共享密钥。
+/// 返回 0=通过 / -5=签名不符 / 负错误码（-4 非 .mox 等）。
+///
+/// # Safety
+/// `handle` 必须来自 [`moxsh_mox_open`] 且未释放；`public_key_hex` 指向合法 NUL 结尾字符串。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_mox_verify_ed25519(
+    handle: *mut moxpkg::MoxPackage,
+    public_key_hex: *const c_char,
+) -> c_int {
+    ffi_guard_ex(
+        move || unsafe { moxsh_mox_verify_ed25519_impl(handle, public_key_hex) },
+        MOXSH_ERR_PANIC,
+    )
+}
+
+unsafe extern "C" fn moxsh_mox_verify_ed25519_impl(
+    handle: *mut moxpkg::MoxPackage,
+    public_key_hex: *const c_char,
+) -> c_int {
+    // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档。
+    unsafe {
+        if handle.is_null() {
+            return -1;
+        }
+        let Some(hex) = read_opt_cstr(public_key_hex) else {
+            return -1;
+        };
+        let Some(pk) = ed25519::public_key_from_hex(&hex) else {
+            return -1;
+        };
+        match (*handle).verify_ed25519(&pk) {
+            Ok(true) => 0,
+            Ok(false) => -5,
+            Err(e) => e.to_code(),
+        }
+    }
 }
 
 /// 解包到 `out_dir`（manifest.json / signature / payload/**，白名单外条目跳过）。
@@ -644,20 +844,21 @@ pub unsafe extern "C" fn moxsh_mox_extract(
 ) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    // P3 panic 屏障：解包 = 不可信第三方 tar 解压，异常折叠为 -99。
-    if handle.is_null() {
-        return -1;
+        // P3 panic 屏障：解包 = 不可信第三方 tar 解压，异常折叠为 -99。
+        if handle.is_null() {
+            return -1;
+        }
+        let handle_ref = &*handle;
+        let Some(out_dir) = read_opt_cstr(out_dir) else {
+            return -1;
+        };
+        ffi_guard(move || {
+            handle_ref
+                .extract_to(std::path::Path::new(&out_dir))
+                .map(|_| 0)
+                .unwrap_or_else(|e| e.to_code())
+        })
     }
-    let handle_ref = &*handle;
-    let Some(out_dir) = read_opt_cstr(out_dir) else {
-        return -1;
-    };
-    ffi_guard(move ||
-        handle_ref
-            .extract_to(std::path::Path::new(&out_dir))
-            .map(|_| 0)
-            .unwrap_or_else(|e| e.to_code()))
-}
 }
 
 /// 列出包内条目到 `out_buf`（行分隔协议：每行 `name|size_bytes`）。
@@ -673,7 +874,10 @@ pub unsafe extern "C" fn moxsh_mox_list(
 ) -> c_int {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(move || unsafe { moxsh_mox_list_impl(handle, out_buf, cap) }, MOXSH_ERR_PANIC)
+    ffi_guard_ex(
+        move || unsafe { moxsh_mox_list_impl(handle, out_buf, cap) },
+        MOXSH_ERR_PANIC,
+    )
 }
 
 unsafe extern "C" fn moxsh_mox_list_impl(
@@ -683,16 +887,16 @@ unsafe extern "C" fn moxsh_mox_list_impl(
 ) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if handle.is_null() {
-        return -1;
+        if handle.is_null() {
+            return -1;
+        }
+        let text: String = (*handle)
+            .list_entries()
+            .iter()
+            .map(|e| format!("{}|{}\n", e.name, e.size))
+            .collect();
+        write_cstr_buf(out_buf, cap, text.trim_end_matches('\n'))
     }
-    let text: String = (*handle)
-        .list_entries()
-        .iter()
-        .map(|e| format!("{}|{}\n", e.name, e.size))
-        .collect();
-    write_cstr_buf(out_buf, cap, text.trim_end_matches('\n'))
-}
 }
 
 /// 把 manifest.json 原文写入 `out_buf`（Kotlin 侧自行 JSON 解析，平台自带 org.json）。
@@ -707,7 +911,10 @@ pub unsafe extern "C" fn moxsh_mox_manifest(
 ) -> c_int {
     // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
     // 异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(move || unsafe { moxsh_mox_manifest_impl(handle, out_buf, cap) }, MOXSH_ERR_PANIC)
+    ffi_guard_ex(
+        move || unsafe { moxsh_mox_manifest_impl(handle, out_buf, cap) },
+        MOXSH_ERR_PANIC,
+    )
 }
 
 unsafe extern "C" fn moxsh_mox_manifest_impl(
@@ -717,16 +924,16 @@ unsafe extern "C" fn moxsh_mox_manifest_impl(
 ) -> c_int {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if handle.is_null() {
-        return -1;
+        if handle.is_null() {
+            return -1;
+        }
+        // open 时已保证 manifest 存在（缺失在 open 即报 NotAMox），此处 unwrap 安全；
+        // 防御起见仍走 map_or 兜底空串。
+        let json = (*handle)
+            .manifest_json_bytes()
+            .map_or_else(String::new, |b| String::from_utf8_lossy(b).into_owned());
+        write_cstr_buf(out_buf, cap, &json)
     }
-    // open 时已保证 manifest 存在（缺失在 open 即报 NotAMox），此处 unwrap 安全；
-    // 防御起见仍走 map_or 兜底空串。
-    let json = (*handle)
-        .manifest_json_bytes()
-        .map_or_else(String::new, |b| String::from_utf8_lossy(b).into_owned());
-    write_cstr_buf(out_buf, cap, &json)
-}
 }
 
 /// 释放句柄（照 moxsh_close 模式；调用后指针失效，重复释放为未定义行为）。
@@ -743,10 +950,10 @@ pub unsafe extern "C" fn moxsh_mox_close(handle: *mut moxpkg::MoxPackage) {
 unsafe extern "C" fn moxsh_mox_close_impl(handle: *mut moxpkg::MoxPackage) {
     // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
     unsafe {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
     }
-}
 }
 
 /// 离线回放一段 asciinema v2 `.cast` 文本，重建出的 Screen 以不透明句柄返回。
@@ -771,10 +978,16 @@ unsafe extern "C" fn moxsh_cast_replay_impl(
     out_screen: *mut *mut crate::screen::Screen,
 ) -> c_int {
     unsafe {
-        let Some(text) = read_opt_cstr(text) else { return -1; };
-        if out_screen.is_null() || text.trim().is_empty() { return -1; }
+        let Some(text) = read_opt_cstr(text) else {
+            return -1;
+        };
+        if out_screen.is_null() || text.trim().is_empty() {
+            return -1;
+        }
         let cast = crate::cast::Cast::parse(&text);
-        if cast.events.is_empty() { return -1; }
+        if cast.events.is_empty() {
+            return -1;
+        }
         *out_screen = Box::into_raw(Box::new(cast.replay()));
         0
     }
@@ -803,10 +1016,7 @@ pub unsafe extern "C" fn moxsh_cast_replay_close(screen: *mut crate::screen::Scr
 /// # Safety
 /// `out_buf` 可为 null 用于探测长度；非 null 时须指向至少 `cap` 字节可写内存。
 #[no_mangle]
-pub unsafe extern "C" fn moxsh_kernel_identity(
-    out_buf: *mut c_char,
-    cap: usize,
-) -> c_int {
+pub unsafe extern "C" fn moxsh_kernel_identity(out_buf: *mut c_char, cap: usize) -> c_int {
     ffi_guard(|| unsafe {
         let s = kernel::identity();
         let bytes = s.as_bytes();
@@ -837,7 +1047,11 @@ pub unsafe extern "C" fn moxsh_kernel_has_capability(name: *const c_char) -> c_i
             Ok(v) => v,
             Err(_) => return 0,
         };
-        if kernel::has_capability(s) { 1 } else { 0 }
+        if kernel::has_capability(s) {
+            1
+        } else {
+            0
+        }
     })
 }
 
@@ -911,10 +1125,16 @@ mod tests {
                 .to_str()
                 .unwrap();
             assert!(s.contains("moxsh-clean-room"), "身份应声明自研: {s}");
-            assert!(s.contains("no termux terminal-emulator code"), "应声明不衍生 Termux 终端内核: {s}");
+            assert!(
+                s.contains("no termux terminal-emulator code"),
+                "应声明不衍生 Termux 终端内核: {s}"
+            );
             // 缓冲不足返回 0，不越界写。
             let mut small = vec![0u8; 4];
-            assert_eq!(moxsh_kernel_identity(small.as_mut_ptr() as *mut c_char, small.len()), 0);
+            assert_eq!(
+                moxsh_kernel_identity(small.as_mut_ptr() as *mut c_char, small.len()),
+                0
+            );
         }
     }
 

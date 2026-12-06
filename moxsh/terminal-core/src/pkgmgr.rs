@@ -180,9 +180,9 @@ pub fn parse_mox_header(data: &[u8]) -> Option<MoxHeader> {
     if data.len() < 4 + 8 || &data[0..4] != MOX_MAGIC {
         return None;
     }
-    let json_len =
-        u64::from_le_bytes([data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11]])
-            as usize;
+    let json_len = u64::from_le_bytes([
+        data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
+    ]) as usize;
     let start = 12;
     // 【bug 修复】原写法 `start + json_len > data.len()` 在恶意超大长度（如
     // 全 0xFF 的 8 字节长度域）下发生 usize 加法溢出，debug 构建直接 panic；
@@ -199,9 +199,7 @@ pub fn parse_mox_header(data: &[u8]) -> Option<MoxHeader> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let payload_len = grab(json, "payload_len")
-        .parse::<u64>()
-        .unwrap_or(0);
+    let payload_len = grab(json, "payload_len").parse::<u64>().unwrap_or(0);
     let sha_hex = grab(json, "sha256");
     let sha = parse_sha256(&sha_hex).unwrap_or([0u8; 32]);
     Some(MoxHeader {

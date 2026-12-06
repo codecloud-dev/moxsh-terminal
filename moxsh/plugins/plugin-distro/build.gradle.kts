@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.moxsh.plugin.distro"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig { minSdk = 28 }
 

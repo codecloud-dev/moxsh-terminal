@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.moxsh.plugin.tasker"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig { minSdk = 28 }
 

@@ -8,30 +8,30 @@ plugins {
 // （连带 load 也 unresolved，见 plugin-store 历史 CI 事故 #63~#83）。必须显式 import。
 import java.util.Properties
 
-// 商店验签密钥：生产值经 CI 注入（环境变量 MOX_STORE_SECRET 或本地
-// local.properties 的 MOX_STORE_SECRET），源码不保留明文密钥；
-// 未注入时 debug / 本地编译验证回退为开发期占位常量。
+// 商店验签公钥：生产值经 CI 注入（环境变量 MOX_STORE_PUBLIC_KEY 或本地
+// local.properties 的同名项）。公钥是公开值，签名私钥不进入仓库与 APK；
+// 未注入时 debug / 本地编译验证回退为开发期公钥。
 val localProps =
     Properties().apply {
         val f = project.rootProject.file("local.properties")
         if (f.exists()) f.inputStream().use { load(it) }
     }
-// 原始密钥值（CI 环境变量 > 本地 local.properties）；为空表示未配置。
-val rawSecret: String? =
-    System.getenv("MOX_STORE_SECRET")
-        ?: localProps.getProperty("MOX_STORE_SECRET")
-// 开发期占位常量：仅 debug / 编译验证允许回退，release 产物严禁（见文件末尾守卫）。
-val DEV_FALLBACK = "moxsh-official-store-v1"
+// 验签公钥（CI 环境变量 > 本地 local.properties）；为空表示未配置。
+val rawPublicKey: String? =
+    System.getenv("MOX_STORE_PUBLIC_KEY")
+        ?: localProps.getProperty("MOX_STORE_PUBLIC_KEY")
+// 开发期公钥：仅 debug / 编译验证允许回退，release 产物要求显式注入（见末尾守卫）。
+val DEV_PUBLIC_KEY = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
 
 android {
     namespace = "com.moxsh.plugin.store"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         minSdk = 28
-        // debug / 未配置时回退开发占位；release 产物会在末尾守卫处直接构建失败。
-        val storeSecret = rawSecret ?: DEV_FALLBACK
-        buildConfigField("String", "MOX_STORE_SECRET", "\"$storeSecret\"")
+        // debug / 未配置时回退开发公钥；release 产物会在末尾守卫处直接构建失败。
+        val storePublicKey = rawPublicKey ?: DEV_PUBLIC_KEY
+        buildConfigField("String", "MOX_STORE_PUBLIC_KEY", "\"$storePublicKey\"")
     }
 
     buildTypes {
@@ -52,7 +52,7 @@ android {
 
     buildFeatures {
         compose = true
-        // MOX_STORE_SECRET 走 buildConfigField 注入，必须显式开特性
+        // MOX_STORE_PUBLIC_KEY 走 buildConfigField 注入，必须显式开特性
         // （AGP 8 默认关闭，漏开报 "defaultConfig contains custom BuildConfig
         // fields, but the feature is disabled"）
         buildConfig = true
@@ -61,12 +61,12 @@ android {
 }
 
 // P0 fail-closed 守卫（2026-11-11 二次修复）：
-// 未注入 MOX_STORE_SECRET 时，禁止产出任何 release 变体产物，防止公开占位密钥
-// 被打进对外分发的包。检查放在 task 执行期（doFirst）而非配置期：
+// 未注入 MOX_STORE_PUBLIC_KEY 时，禁止产出任何 release 变体产物，防止开发期
+// 公钥被打进对外分发的包。检查放在 task 执行期（doFirst）而非配置期：
 //   · gradle clean assembleDebug                  → 不触发，编译验证可正常跑
 //   · gradle assembleRelease / bundleRelease / build → 触发，立即失败
 // 这样既不削弱安全，也不再让 Dependabot / fork PR 的 debug 编译假失败。
-if (rawSecret.isNullOrBlank()) {
+if (rawPublicKey.isNullOrBlank()) {
     tasks.configureEach {
         if (name.startsWith("assembleRelease") ||
             name.startsWith("bundleRelease") ||
@@ -74,9 +74,9 @@ if (rawSecret.isNullOrBlank()) {
         ) {
             doFirst {
                 throw GradleException(
-                    "MOX_STORE_SECRET 未配置：release 产物禁止回退到公开 DEV_FALLBACK 密钥 " +
-                        "（moxsh-official-store-v1）。请在 CI 环境变量或 local.properties 设置 " +
-                        "MOX_STORE_SECRET 后再打 release 包。",
+                    "MOX_STORE_PUBLIC_KEY 未配置：release 产物禁止回退到开发期公钥。" +
+                        "请在 CI 环境变量或 local.properties 设置 MOX_STORE_PUBLIC_KEY" +
+                        "（Ed25519 公钥，64 位 hex）后再打 release 包。",
                 )
             }
         }

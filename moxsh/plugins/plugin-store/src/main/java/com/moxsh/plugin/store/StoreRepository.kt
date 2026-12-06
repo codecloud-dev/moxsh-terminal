@@ -11,19 +11,20 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * .mox 商店验签密钥（D15/D17）的注入入口。
+ * .mox 商店验签公钥（D15/D17）的注入入口。
  *
- * 源码**不再硬编码明文密钥**：真实值由构建期注入——读取 `local.properties`
- * 的 `MOX_STORE_SECRET` 或 CI 环境变量（见 `plugin-store/build.gradle.kts`），
- * 经 `BuildConfig.MOX_STORE_SECRET` 暴露给运行时代码。Release 构建必须在 CI
- * 注入正式密钥（来自密钥库/CI Secret），开发期回退为本地测试常量。
+ * 验签改为非对称：APK 内只持有**公钥**（公开值，泄露也无法伪造签名），
+ * 私钥在签名/发布侧保管，不进入仓库与构建产物。真实公钥由构建期注入——
+ * 读取 `local.properties` 的 `MOX_STORE_PUBLIC_KEY` 或 CI 环境变量，经
+ * `BuildConfig.MOX_STORE_PUBLIC_KEY` 暴露给运行时代码。
  */
 object StoreSecrets {
     /**
-     * 开发期本地包验签用的占位密钥（仅 `BuildConfig` 未注入时生效）。
-     * 正式签名密钥由构建注入，永远不会出现在库源码里。
+     * 开发期验签公钥（仅 `BuildConfig` 未注入时生效）。这是公钥不是密钥；
+     * 对应私钥只用于本地测试包签名，不进入任何分发产物。
      */
-    const val DEV_FALLBACK_SECRET: String = "moxsh-official-store-v1"
+    const val DEV_VERIFY_PUBLIC_KEY: String =
+        "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
 
     /**
      * P1 修复：插件 id 白名单。id 来自包内 manifest（作者可控）/云端清单，
@@ -444,7 +445,7 @@ object StoreInstaller {
         entry: StoreEntry,
         api: StoreApi,
         policyCatalog: List<StoreEntry> = emptyList(),
-        secret: String = com.moxsh.plugin.store.BuildConfig.MOX_STORE_SECRET,
+        publicKeyHex: String = com.moxsh.plugin.store.BuildConfig.MOX_STORE_PUBLIC_KEY,
         onProgress: suspend (Int, String) -> Unit,
     ): Boolean {
         // ① 下载/定位（0-35%）：云源走 download；本地/内置包直接定位文件。
@@ -455,9 +456,9 @@ object StoreInstaller {
         }
         onProgress(35, "下载完成（${file.length() / 1024} KB）")
 
-        // ② 验签（35-55%）：HMAC-SHA256(secret, manifest)。
+        // ② 验签（35-55%）：Ed25519 公钥验签，私钥不在 APK 内。
         onProgress(40, "验签中")
-        if (!MoxPackage.verify(file.absolutePath, secret)) {
+        if (!MoxPackage.verifyWithPublicKey(file.absolutePath, publicKeyHex)) {
             onProgress(0, "验签失败：包被篡改或来源不可信")
             return false
         }

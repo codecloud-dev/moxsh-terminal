@@ -198,6 +198,8 @@ struct AltScreenState {
     saved_fg: u32,
     saved_bg: u32,
     saved_attrs: u16,
+    saved_auto_wrap: bool,
+    auto_wrap: bool,
     scroll_top: usize,
     scroll_bottom: usize,
 }
@@ -238,6 +240,9 @@ pub struct Screen {
     saved_fg: u32,
     saved_bg: u32,
     saved_attrs: u16,
+    /// DECSC 同时保存的自动换行模式（DECAWM）；补全光标属性，避免 DECRC 后
+    /// 换行行为残留（程序在备用屏关掉自动换行、退出后主屏仍不换行）。
+    saved_auto_wrap: bool,
     cur_fg: u32,
     cur_bg: u32,
     pub(crate) cur_attrs: u16,
@@ -280,6 +285,7 @@ impl Screen {
             saved_fg: 0,
             saved_bg: 0,
             saved_attrs: 0,
+            saved_auto_wrap: true,
             cur_fg: 0,
             cur_bg: 0,
             cur_attrs: 0,
@@ -519,6 +525,8 @@ impl Screen {
             saved_fg: self.saved_fg,
             saved_bg: self.saved_bg,
             saved_attrs: self.saved_attrs,
+            saved_auto_wrap: self.saved_auto_wrap,
+            auto_wrap: self.auto_wrap,
             cur_fg: self.cur_fg,
             cur_bg: self.cur_bg,
             cur_attrs: self.cur_attrs,
@@ -552,11 +560,13 @@ impl Screen {
         self.saved_fg = st.saved_fg;
         self.saved_bg = st.saved_bg;
         self.saved_attrs = st.saved_attrs;
+        self.saved_auto_wrap = st.saved_auto_wrap;
         self.cur_fg = st.cur_fg;
         self.cur_bg = st.cur_bg;
         self.cur_attrs = st.cur_attrs;
         self.scroll_top = st.scroll_top.min(self.rows.saturating_sub(1));
         self.scroll_bottom = st.scroll_bottom.min(self.rows.saturating_sub(1));
+        self.auto_wrap = st.auto_wrap;
         self.pending_wrap = false;
         for r in 0..self.rows {
             self.mark(r);
@@ -575,6 +585,7 @@ impl Screen {
         self.saved_fg = self.cur_fg;
         self.saved_bg = self.cur_bg;
         self.saved_attrs = self.cur_attrs;
+        self.saved_auto_wrap = self.auto_wrap;
     }
 
     pub fn restore_cursor(&mut self) {
@@ -584,6 +595,7 @@ impl Screen {
         self.cur_fg = self.saved_fg;
         self.cur_bg = self.saved_bg;
         self.cur_attrs = self.saved_attrs;
+        self.auto_wrap = self.saved_auto_wrap;
         self.pending_wrap = false;
     }
 
@@ -620,7 +632,9 @@ impl Screen {
     pub fn hyperlink_at(&self, abs_row: usize, col: usize) -> Option<&str> {
         self.hyperlinks
             .iter()
-            .find(|h| h.row == abs_row && col >= h.col_start && col < h.col_end.max(h.col_start + 1))
+            .find(|h| {
+                h.row == abs_row && col >= h.col_start && col < h.col_end.max(h.col_start + 1)
+            })
             .map(|h| h.uri.as_str())
     }
 
@@ -708,7 +722,9 @@ impl Screen {
         let mut acc_map: Vec<(usize, usize)> = Vec::new();
         for (abs, row) in raw.iter().enumerate() {
             if !acc.is_empty() || !acc_map.is_empty() {
-                let prev_wrapped = raw[abs - 1].last().is_some_and(|c| c.attrs & ATTR_WRAP != 0);
+                let prev_wrapped = raw[abs - 1]
+                    .last()
+                    .is_some_and(|c| c.attrs & ATTR_WRAP != 0);
                 if !prev_wrapped {
                     logical.push((std::mem::take(&mut acc), std::mem::take(&mut acc_map)));
                 }
@@ -761,15 +777,18 @@ impl Screen {
             map_old.iter_mut().for_each(|m| *m = (0, 0));
         }
 
-        fn remap(old_abs: usize, old_col: usize, map: &[(usize, usize)], old_cols: usize,
-                 cols: usize, max_row: usize) -> (usize, usize) {
+        fn remap(
+            old_abs: usize,
+            old_col: usize,
+            map: &[(usize, usize)],
+            old_cols: usize,
+            cols: usize,
+            max_row: usize,
+        ) -> (usize, usize) {
             let (base, offset) = map.get(old_abs).copied().unwrap_or((0, 0));
             let col = old_col.min(old_cols.saturating_sub(1));
             let target = offset + col;
-            (
-                (base + target / cols).min(max_row),
-                target % cols,
-            )
+            ((base + target / cols).min(max_row), target % cols)
         }
         let max_row = output.len().saturating_sub(1);
         let cursor_abs = self.history.len() + self.cursor_y.min(old_rows.saturating_sub(1));
@@ -803,7 +822,9 @@ impl Screen {
         let split = output.len() - keep;
         self.history = crate::ring::RingBuffer::new(self.max_history);
         for line in &output[..split] {
-            self.history.push(Line { cells: line.clone() });
+            self.history.push(Line {
+                cells: line.clone(),
+            });
         }
         self.cells = vec![Cell::default(); cols * rows];
         for (r, line) in output[split..].iter().enumerate() {
@@ -893,13 +914,9 @@ fn parse_ext_color(params: &[u32], i: usize) -> Option<(u32, usize)> {
 fn xterm_256(idx: usize) -> u32 {
     if idx < 16 {
         let p = if idx < 8 {
-            [
-                0x00, 0xcd, 0x0d, 0xe5, 0x24, 0xbc, 0x11, 0xe5,
-            ]
+            [0x00, 0xcd, 0x0d, 0xe5, 0x24, 0xbc, 0x11, 0xe5]
         } else {
-            [
-                0x66, 0xf1, 0x23, 0xf5, 0x3b, 0xd6, 0x29, 0xff,
-            ]
+            [0x66, 0xf1, 0x23, 0xf5, 0x3b, 0xd6, 0x29, 0xff]
         };
         // 简化：8 色板重复亮/暗
         let base = idx % 8;
@@ -989,7 +1006,7 @@ mod tests {
         assert_eq!(s.cell_at(1, 0).code, 'X' as u32);
         assert_eq!(s.cell_at(1, 1).code, 0);
         assert_eq!(s.cell_at(1, 5).code, 0); // EL0 已清掉右侧
-        // 重填后验证 EL1：行首 → 光标（含）清空，光标右侧保留。
+                                             // 重填后验证 EL1：行首 → 光标（含）清空，光标右侧保留。
         s.set_cursor(0, 1);
         for _ in 0..6 {
             s.put_char('X' as u32);
@@ -1075,7 +1092,9 @@ mod tests {
         }
         assert_eq!(s.cell_at(0, 3).attrs & ATTR_WRAP, ATTR_WRAP);
         s.resize(8, 2);
-        let joined: String = (0..8).map(|c| char::from_u32(s.cell_at(0, c).code).unwrap()).collect();
+        let joined: String = (0..8)
+            .map(|c| char::from_u32(s.cell_at(0, c).code).unwrap())
+            .collect();
         assert_eq!(joined, "abcdefgh");
         assert_eq!(s.cell_at(0, 7).attrs & ATTR_WRAP, 0);
     }
@@ -1089,7 +1108,16 @@ mod tests {
         }
         s.resize(4, 4);
         let row = |r: usize| -> String {
-            (0..4).map(|c| { let v = s.cell_at(r, c).code; if v == 0 { ' ' } else { char::from_u32(v).unwrap_or(' ') } }).collect()
+            (0..4)
+                .map(|c| {
+                    let v = s.cell_at(r, c).code;
+                    if v == 0 {
+                        ' '
+                    } else {
+                        char::from_u32(v).unwrap_or(' ')
+                    }
+                })
+                .collect()
         };
         assert_eq!(row(0), "abcd");
         assert_eq!(row(1), "efgh");
@@ -1124,5 +1152,35 @@ mod tests {
         s.restore_cursor();
         assert_eq!(s.cur_attrs & ATTR_BOLD, ATTR_BOLD, "恢复后粗体应还原");
         assert_eq!(s.cur_fg, 0xff0000, "恢复后前景色应还原");
+    }
+
+    /// DECSC/DECRC 还须保存自动换行模式（补全光标属性）。
+    #[test]
+    fn save_restore_cursor_preserves_auto_wrap() {
+        let mut s = Screen::new(4, 2, 8);
+        assert!(s.auto_wrap);
+        s.auto_wrap = false;
+        s.save_cursor();
+        s.auto_wrap = true;
+        s.restore_cursor();
+        assert!(!s.auto_wrap, "DECRC 应还原 DECSC 保存的自动换行模式");
+    }
+
+    /// 备用屏退出后自动换行模式（含 DECSC 保存值）一并还原。
+    #[test]
+    fn alt_screen_exit_restores_auto_wrap() {
+        let mut s = Screen::new(4, 2, 8);
+        s.auto_wrap = false;
+        s.save_cursor();
+        s.enter_alt_screen();
+        s.auto_wrap = true;
+        s.save_cursor();
+        s.exit_alt_screen();
+        assert!(!s.auto_wrap, "退出备用屏应还原进入前的自动换行模式");
+        s.restore_cursor();
+        assert!(
+            !s.auto_wrap,
+            "退出备用屏应还原进入前 DECSC 保存的自动换行模式"
+        );
     }
 }
