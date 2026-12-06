@@ -134,41 +134,67 @@ jobs:
           done
           existing="$(cut -f1 /tmp/gassets.tsv)"
           has() { printf '%s\n' "$existing" | grep -Fxq "$1"; }
-          ok=0; fail=0
-          # 大文件优先传：Gitee 上行慢，避免小文件占满 job 时间导致大文件没机会。
-          ordered=$(find . -maxdepth 1 -type f -printf '%s\t%f\n' | sort -rn | cut -f2-)
-          for f in $ordered; do
-            case "$f" in *.zip|*.tar.gz) continue;; esac
-            fsz=$(stat -c%s "$f")
-            # Gitee 单附件上限 100MB（GVP 200MB），超限文件跳过并在日志标注，避免白等超时。
-            if [ "$fsz" -gt 104857600 ]; then
-              echo "SKIP 超过 Gitee 单附件 100MB 上限: $f ($(stat -c%s "$f") bytes)"; continue
+          upload_one() {
+            local src="$1" remote="$2"
+            local fsz; fsz=$(stat -c%s "$src")
+            if has "$remote"; then
+              local gsz; gsz=$(awk -F'\t' -v n="$remote" '$1==n {print $3; exit}' /tmp/gassets.tsv)
+              if [ "$gsz" = "$fsz" ]; then echo "SKIP 已存在且大小一致: $remote"; return 0; fi
+              echo "WARN 远端大小不一致，重新上传: $remote (local=$fsz remote=$gsz)"
             fi
-            if has "$f"; then
-              gsz=$(awk -F'\t' -v n="$f" '$1==n {print $3; exit}' /tmp/gassets.tsv)
-              if [ "$gsz" = "$fsz" ]; then echo "SKIP 已存在且大小一致: $f"; continue; fi
-              echo "WARN 远端资产大小不一致，重新上传: $f (local=$fsz remote=$gsz)"
-            fi
-            # 大文件给更长上传窗口；Gitee 上行速率低，小文件 7 分钟足够。
-            if [ "$fsz" -gt 20000000 ]; then limit=1800; else limit=420; fi
-            code=""
+            local limit=420; [ "$fsz" -gt 20000000 ] && limit=900
+            local code=""
             for attempt in 1 2; do
               code="$(curl -sS -o /tmp/g.json -w '%{http_code}' -X POST \
                 --connect-timeout 15 --max-time "$limit" \
                 -H "Authorization: token ${GITEE_TOKEN}" \
-                "${API}" -F "file=@${f}" 2>/dev/null)" || code=000
+                "${API}" -F "file=@${src};filename=${remote}" 2>/dev/null)" || code=000
               if [ "$code" = "200" ] || [ "$code" = "201" ]; then break; fi
               if [ "$code" = "401" ] || [ "$code" = "403" ]; then
-                echo "::error::上传 ${f} 返回 HTTP ${code}：无附件上传权限"; exit 1
+                echo "::error::上传 ${remote} 返回 HTTP ${code}：无附件上传权限"; return 1
               fi
-              echo "RETRY ${f} 第 ${attempt} 次 HTTP=${code} (limit=${limit}s)"
+              echo "RETRY ${remote} 第 ${attempt} 次 HTTP=${code} (limit=${limit}s)"
               [ "$attempt" -lt 2 ] && sleep 10
             done
             if [ "$code" = "200" ] || [ "$code" = "201" ]; then
-              echo "OK 上传成功: $f (${fsz} bytes)"; ok=$((ok+1))
+              echo "OK 上传成功: $remote (${fsz} bytes)"; return 0
+            fi
+            echo "FAIL 上传失败: $remote (HTTP ${code})"; return 1
+          }
+          ok=0; fail=0
+          CHUNK_LIMIT=62914560   # 超过 60MB 走分片，规避大文件单连接超时。
+          CHUNK_SIZE=16777216    # 每片 16MB，远低于 Gitee 单附件 100MB 上限。
+          mkdir -p /tmp/parts
+          # 大文件优先，避免小文件占满 job 时间。
+          ordered=$(find . -maxdepth 1 -type f -printf '%s\t%f\n' | sort -rn | cut -f2-)
+          for f in $ordered; do
+            case "$f" in *.zip|*.tar.gz) continue;; esac
+            fsz=$(stat -c%s "$f")
+            if [ "$fsz" -gt "$CHUNK_LIMIT" ]; then
+              echo "分片上传: $f (${fsz} bytes)"
+              rm -f /tmp/parts/"${f}".part*
+              split -b "$CHUNK_SIZE" -d -a 2 "$f" /tmp/parts/"${f}".part
+              part_fail=0
+              for p in /tmp/parts/"${f}".part*; do
+                pn=$(basename "$p")
+                upload_one "$p" "$pn" || part_fail=$((part_fail+1))
+              done
+              # 合并脚本 + 原文件 sha256，让用户可离线还原并校验。
+              sum=$(sha256sum "$f" | cut -d' ' -f1)
+              printf '%s  %s\n' "$sum" "$f" > /tmp/parts/"${f}".sha256
+              printf '#!/bin/sh\nset -e\ncat "%s".part* > "%s"\nsha256sum -c "%s".sha256\necho "还原完成: %s"\n' \
+                "$f" "$f" "$f" "$f" > /tmp/parts/"${f}".merge.sh
+              chmod +x /tmp/parts/"${f}".merge.sh
+              upload_one /tmp/parts/"${f}".sha256 "${f}.sha256" || part_fail=$((part_fail+1))
+              upload_one /tmp/parts/"${f}".merge.sh "${f}.merge.sh" || part_fail=$((part_fail+1))
+              if [ "$part_fail" -eq 0 ]; then
+                echo "OK 分片上传完成: $f"; ok=$((ok+1))
+              else
+                echo "FAIL 分片上传有 ${part_fail} 项失败: $f"; fail=$((fail+1))
+              fi
             else
-              echo "FAIL 上传失败: $f (HTTP ${code})"; fail=$((fail+1))
+              upload_one "$f" "$f" && ok=$((ok+1)) || fail=$((fail+1))
             fi
           done
-          echo "上传结果：${ok} 成功 / ${fail} 失败"
+          echo "上传结果：${ok} 个文件成功 / ${fail} 个失败（大文件已分片）"
           [ "$fail" -eq 0 ] || exit 1
