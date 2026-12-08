@@ -24,10 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 安装工具链（跟随 rust-toolchain.toml 钉死 1.86.0）
+      - name: 安装工具链（跟随 rust-toolchain.toml 钉死 1.93.0）
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.86.0"
+          toolchain: "1.93.0"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: moxsh/terminal-core
@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.86.0"
+          toolchain: "1.93.0"
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -57,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # audit 是独立工具（不参与构建），用预编译二进制安装，
-      # 避免受项目钉死的 1.86.0 工具链限制（cargo-audit 0.22.x 需 1.88+）
+      # 避免受项目钉死的 1.93.0 工具链限制（cargo-audit 0.22.x 需 1.88+）
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
@@ -72,7 +72,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.86.0"
+          toolchain: "1.93.0"
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:

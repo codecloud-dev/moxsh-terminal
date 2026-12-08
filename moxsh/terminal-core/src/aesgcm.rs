@@ -37,7 +37,7 @@ const fn gpow(mut a: u8, mut e: u32) -> u8 {
 }
 
 const fn rol8(x: u8, n: u32) -> u8 {
-    (x << n) | (x >> (8 - n))
+    x.rotate_left(n)
 }
 
 /// AES S-box：GF(2^8) 乘法逆 + 仿射变换，编译期生成，避免手抄表出错。
@@ -61,13 +61,13 @@ fn expand_key(key: &[u8; 32]) -> [u8; 240] {
     while i < 60 {
         let mut t = [0u8; 4];
         t.copy_from_slice(&w[(i - 1) * 4..i * 4]);
-        if i % 8 == 0 {
+        if i.is_multiple_of(8) {
             t.rotate_left(1);
             for b in &mut t {
                 *b = SBOX[*b as usize];
             }
             t[0] ^= RCON[i / 8];
-        } else if i % 8 == 4 {
+        } else if (i % 8) == 4 {
             for b in &mut t {
                 *b = SBOX[*b as usize];
             }

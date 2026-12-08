@@ -40,7 +40,7 @@ pub fn identity() -> String {
 
 /// 某能力是否已实现（按精确名匹配）。
 pub fn has_capability(name: &str) -> bool {
-    CAPABILITIES.iter().any(|c| *c == name)
+    CAPABILITIES.contains(&name)
 }
 
 #[cfg(test)]

@@ -618,11 +618,11 @@ impl KeyStore {
         let mut salt = [0u8; 16];
         let mut nonce = [0u8; 12];
         if !crypto::random_bytes(&mut salt) || !crypto::random_bytes(&mut nonce) {
-            return Err(io::Error::new(io::ErrorKind::Other, "随机数不可用"));
+            return Err(io::Error::other("随机数不可用"));
         }
         let key = aesgcm::derive_key(passphrase, &salt, 100_000);
         let sealed = aesgcm::seal(&key, Some(&nonce), KEY_AAD, seed)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "加密失败"))?;
+            .ok_or_else(|| io::Error::other("加密失败"))?;
         let mut blob = Vec::with_capacity(KEY_MAGIC.len() + 28 + sealed.len());
         blob.extend_from_slice(KEY_MAGIC);
         blob.extend_from_slice(&salt);

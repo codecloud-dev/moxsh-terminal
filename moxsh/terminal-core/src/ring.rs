@@ -139,7 +139,7 @@ impl OverflowBuffer {
             // 2) mmap 空间不足：先建新映射，再迁移旧数据、换旧映射（同样规避借用冲突）。
             //    Android 无 mremap，用"新建映射 + 搬数据 + munmap 旧映射"替代，
             //    扩容是低频事件，代价可接受。
-            if end > self.map.as_ref().unwrap().len {
+            if self.map.as_ref().is_some_and(|m| end > m.len) {
                 let new_area = self.create_map((end * 2).max(1024 * 1024))?;
                 let new_ptr = new_area.ptr;
                 let new_len = new_area.len;
@@ -152,13 +152,16 @@ impl OverflowBuffer {
                 }
                 // 旧 fd（old.file）随 old 离开作用域自动关闭
             }
-            let area = self.map.as_ref().unwrap();
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    area.ptr.add(self.written),
-                    data.len(),
-                );
+            // 外层 `if self.map.is_some()` 已保证存在；if-let 取值避免 unwrap
+            // （clippy 1.93 unnecessary_unwrap 严格模式）。
+            if let Some(area) = self.map.as_ref() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        area.ptr.add(self.written),
+                        data.len(),
+                    );
+                }
             }
             self.written = end;
         } else {

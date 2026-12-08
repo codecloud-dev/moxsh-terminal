@@ -20,6 +20,10 @@
 - **会话保活 / 密钥保险箱 / 命令面板**：`BootKeepalive.kt`、`VaultUi.kt`、`PaletteOverlay.kt` 接入真实启动入口与设置页。
 - **织物 JNI 真桥接**：`bridge.cpp` 转发 7 个 `moxsh_fabric_*` C-ABI 到 `TerminalCore`，新增 `JniFabricRuntime`（商店优先走真实内核，native 不可用时回退 `LocalFabricRuntime`）。清单注入 `packageRoot` 使相对 `entry` 解析到已安装目录，外部插件进程由 Rust 真正拉起、握手与撤销。
 
+### 安全 / 构建
+
+- **修复 RUSTSEC-2026-0620**：`curve25519-dalek 4.1.3`（经 `ed25519-dalek 2.2.0` 引入）升级到 `ed25519-dalek 3.0 / curve25519-dalek 5.1`，消除 AVX-512 后端标量乘法算术错误。工具链由 1.86.0 提升到 1.93.0（补丁依赖 sha2 0.11 需 ≥1.88）；同步修复 1.93 clippy 的 9 处新 lint（`rotate_left/right`、`is_multiple_of`、`contains`、`Error::other`、`unnecessary_unwrap`）。150+ 单测 / 9 集成测 / clippy -D warnings / cargoNdkBuild arm64+x86_64 全绿。
+
 ### 版本
 
 - Android `versionName` 1.2.1 / `versionCode` 69；Rust crate `1.2.1`（小更新按约定 patch +1，合法 semver；Cargo 不接受前导零）。
