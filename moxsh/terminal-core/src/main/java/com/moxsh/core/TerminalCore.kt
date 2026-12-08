@@ -68,6 +68,21 @@ class TerminalCore {
     external fun nativeCastRecording(sess: Long): Int
     external fun nativeInjectOutput(sess: Long, buf: ByteArray): Int
 
+    // ── 插件织物（MFP v1）：外部语言插件进程由 Rust 内核拉起并握手 ──
+    /** 创建运行时句柄，失败返回 0；调用方须用 nativeFabricDestroy 释放。 */
+    external fun nativeFabricCreate(): Long
+    external fun nativeFabricDestroy(rt: Long)
+    /** 注册 manifest JSON（附加 packageRoot 注入包根）；返回 0=OK，负数为错误码。 */
+    external fun nativeFabricRegister(rt: Long, manifestJson: String): Int
+    /** 启动插件进程并握手；返回 0=OK。 */
+    external fun nativeFabricEnable(rt: Long, pluginId: String): Int
+    /** 逆序撤销贡献并回收进程；返回 0=OK。 */
+    external fun nativeFabricDisable(rt: Long, pluginId: String): Int
+    /** 调用插件方法，返回 JSON 字符串；失败返回空串。params 可为 null。 */
+    external fun nativeFabricInvoke(rt: Long, pluginId: String, method: String, params: String?): String
+    /** 列出全部能力插槽的 JSON 数组字符串。 */
+    external fun nativeFabricListSlots(rt: Long): String
+
     /** 打开一个终端会话；失败返回 null。 */
     fun open(command: String, cols: Int, rows: Int): Session? {
         val ptr = nativeOpenPty(command, cols, rows)

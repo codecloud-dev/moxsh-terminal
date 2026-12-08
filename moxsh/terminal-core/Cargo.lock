@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "moxsh-terminal-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "cc",
  "ed25519-dalek",

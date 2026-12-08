@@ -37,6 +37,15 @@ extern "C" {
     int   moxsh_cast_stop(void* sess);
     int   moxsh_cast_recording(void* sess);
     int   moxsh_inject_output(void* sess, const uint8_t* buf, size_t len);
+    // 插件织物 C-ABI（MFP v1）：外部语言插件进程由 Rust 内核拉起并握手。
+    void* moxsh_fabric_create(void);
+    void  moxsh_fabric_destroy(void* rt);
+    int   moxsh_fabric_register_manifest(void* rt, const char* manifest_json);
+    int   moxsh_fabric_enable(void* rt, const char* plugin_id);
+    int   moxsh_fabric_disable(void* rt, const char* plugin_id);
+    int   moxsh_fabric_invoke(void* rt, const char* plugin_id, const char* method,
+                              const char* params_json, char* out_buf, size_t cap);
+    int   moxsh_fabric_list_slots(void* rt, char* out_buf, size_t cap);
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -315,4 +324,85 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_moxsh_shared_MoxPackage_nativeManifest(JNIEnv* env, jclass, jlong handle) {
     std::string json = c_string_getter(moxsh_mox_manifest, reinterpret_cast<void*>(handle));
     return env->NewStringUTF(json.c_str());
+}
+
+// ── 插件织物 JNI：把 FabricRuntime 的 C-ABI 暴露给 Kotlin 商店，使外部插件进程真正被拉起。
+//    所有字符串经 UTF-8 传递；invoke 的 C-ABI 缓冲探测语义为「不足返回 0」，故用倍增重试。
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_moxsh_core_TerminalCore_nativeFabricCreate(JNIEnv*, jobject) {
+    return reinterpret_cast<jlong>(moxsh_fabric_create());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_moxsh_core_TerminalCore_nativeFabricDestroy(JNIEnv*, jobject, jlong rt) {
+    moxsh_fabric_destroy(reinterpret_cast<void*>(rt));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeFabricRegister(JNIEnv* env, jobject,
+                                                      jlong rt, jstring json) {
+    const char* p = env->GetStringUTFChars(json, nullptr);
+    int rc = moxsh_fabric_register_manifest(reinterpret_cast<void*>(rt), p);
+    env->ReleaseStringUTFChars(json, p);
+    return rc;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeFabricEnable(JNIEnv* env, jobject,
+                                                    jlong rt, jstring id) {
+    const char* p = env->GetStringUTFChars(id, nullptr);
+    int rc = moxsh_fabric_enable(reinterpret_cast<void*>(rt), p);
+    env->ReleaseStringUTFChars(id, p);
+    return rc;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_moxsh_core_TerminalCore_nativeFabricDisable(JNIEnv* env, jobject,
+                                                     jlong rt, jstring id) {
+    const char* p = env->GetStringUTFChars(id, nullptr);
+    int rc = moxsh_fabric_disable(reinterpret_cast<void*>(rt), p);
+    env->ReleaseStringUTFChars(id, p);
+    return rc;
+}
+
+// 倍增缓冲调用 invoke，返回 NUL 结尾字符串去掉 NUL 后的内容；失败返回空串。
+static std::string fabric_invoke(JNIEnv* env, void* rt, jstring id, jstring method, jstring params) {
+    const char* pid = env->GetStringUTFChars(id, nullptr);
+    const char* pm = env->GetStringUTFChars(method, nullptr);
+    const char* pp = params ? env->GetStringUTFChars(params, nullptr) : nullptr;
+    std::string out;
+    size_t cap = 4096;
+    for (int attempt = 0; attempt < 9; ++attempt) {
+        std::string buf(cap, '\0');
+        int n = moxsh_fabric_invoke(rt, pid, pm, pp, buf.data(), buf.size());
+        if (n > 0) { out.assign(buf.data(), static_cast<size_t>(n - 1)); break; }
+        if (n != 0) break; // 负错误码：插件调用失败
+        if (cap >= (1u << 20)) break; // 上限 1MiB，与协议行上限一致
+        cap *= 2;
+    }
+    env->ReleaseStringUTFChars(id, pid);
+    env->ReleaseStringUTFChars(method, pm);
+    if (params) env->ReleaseStringUTFChars(params, pp);
+    return out;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_moxsh_core_TerminalCore_nativeFabricInvoke(JNIEnv* env, jobject,
+                                                    jlong rt, jstring id,
+                                                    jstring method, jstring params) {
+    std::string out = fabric_invoke(env, reinterpret_cast<void*>(rt), id, method, params);
+    return env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_moxsh_core_TerminalCore_nativeFabricListSlots(JNIEnv* env, jobject, jlong rt) {
+    void* h = reinterpret_cast<void*>(rt);
+    int need = moxsh_fabric_list_slots(h, nullptr, 0);
+    if (need <= 0) return env->NewStringUTF("");
+    std::string buf(static_cast<size_t>(need), '\0');
+    int got = moxsh_fabric_list_slots(h, buf.data(), buf.size());
+    if (got <= 0) return env->NewStringUTF("");
+    buf.resize(static_cast<size_t>(got - 1)); // 去 NUL
+    return env->NewStringUTF(buf.c_str());
 }

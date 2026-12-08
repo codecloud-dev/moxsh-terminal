@@ -17,6 +17,8 @@ pub mod compat;
 pub mod crypto;
 /// Ed25519 非对称签名（包验签 / SSH 密钥派生共用）。
 pub mod ed25519;
+/// MFP v1 插件织物运行时：语言无关的「一切皆插件」子进程插件框架。
+pub mod fabric;
 pub mod ipc;
 /// 内核身份与能力清单（自研 clean-room 声明，JNI 侧可核对）。
 pub mod kernel;
@@ -1055,6 +1057,185 @@ pub unsafe extern "C" fn moxsh_kernel_has_capability(name: *const c_char) -> c_i
     })
 }
 
+// ============ 插件织物 C-ABI（MFP v1：语言无关子进程插件） ============
+// 所有权约定：create 返回堆指针，调用方须用 destroy 释放（销毁时回收全部插件进程）。
+// 所有 c_int 入口经 ffi_guard 屏障：内部 panic 折叠为 MOXSH_ERR_PANIC(-99)。
+// 错误码：0=OK，-1=RESERVED_SLOT，-2=PERMISSION，-3=TIMEOUT，-4=FAULTED，
+//         -5=BAD_MANIFEST，-6=INVALID_ARG，-7=NOT_FOUND。
+
+/// 创建 MFP 运行时；返回堆分配指针，失败返回 null。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_fabric_create() -> *mut fabric::FabricRuntime {
+    ffi_guard_ex(
+        || Box::into_raw(Box::new(fabric::FabricRuntime::new())),
+        std::ptr::null_mut(),
+    )
+}
+
+/// 销毁 MFP 运行时并回收其全部插件进程。`rt` 为 null 时无操作。
+///
+/// # Safety
+/// `rt` 必须是 moxsh_fabric_create 返回且尚未释放的指针，或为 null。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_fabric_destroy(rt: *mut fabric::FabricRuntime) {
+    ffi_guard_ex(
+        || unsafe {
+            if !rt.is_null() {
+                drop(Box::from_raw(rt));
+            }
+        },
+        (),
+    );
+}
+
+/// 注册 plugin.json（v1/v2）。仅校验与登记，不启动进程；用 enable 启动。
+/// 保留 id 前缀 `market.` / `kernel.` 返回 -1，清单非法返回 -5。
+///
+/// # Safety
+/// `rt` 非 null；`manifest_json` 为 NUL 结尾 UTF-8 字符串或 null。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_fabric_register_manifest(
+    rt: *mut fabric::FabricRuntime,
+    manifest_json: *const c_char,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if rt.is_null() {
+            return fabric::FABRIC_ERR_INVALID_ARG;
+        }
+        let json = match read_opt_cstr(manifest_json) {
+            Some(s) => s,
+            None => return fabric::FABRIC_ERR_INVALID_ARG,
+        };
+        match (*rt).register_manifest_json(&json) {
+            Ok(()) => fabric::FABRIC_OK,
+            Err(e) => fabric::error_code(&e),
+        }
+    })
+}
+
+/// 启动插件进程、5s 握手、注册全部 contributes（可逆）。
+///
+/// # Safety
+/// `rt` / `plugin_id` 非 null；`plugin_id` 为 NUL 结尾 UTF-8 字符串。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_fabric_enable(
+    rt: *mut fabric::FabricRuntime,
+    plugin_id: *const c_char,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if rt.is_null() {
+            return fabric::FABRIC_ERR_INVALID_ARG;
+        }
+        let id = match read_opt_cstr(plugin_id) {
+            Some(s) => s,
+            None => return fabric::FABRIC_ERR_INVALID_ARG,
+        };
+        match (*rt).enable(&id) {
+            Ok(()) => fabric::FABRIC_OK,
+            Err(e) => fabric::error_code(&e),
+        }
+    })
+}
+
+/// 禁用插件：逆序撤销其全部贡献、恢复前任、回收进程。保留插槽返回 -1。
+///
+/// # Safety
+/// `rt` / `plugin_id` 非 null；`plugin_id` 为 NUL 结尾 UTF-8 字符串。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_fabric_disable(
+    rt: *mut fabric::FabricRuntime,
+    plugin_id: *const c_char,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if rt.is_null() {
+            return fabric::FABRIC_ERR_INVALID_ARG;
+        }
+        let id = match read_opt_cstr(plugin_id) {
+            Some(s) => s,
+            None => return fabric::FABRIC_ERR_INVALID_ARG,
+        };
+        match (*rt).disable(&id) {
+            Ok(_) => fabric::FABRIC_OK,
+            Err(e) => fabric::error_code(&e),
+        }
+    })
+}
+
+/// 调用插件注册的方法（如 ping / tool/call）；结果 JSON 写入 out_buf。
+/// `params_json` 可为 null（无参数）；out_buf 可为 null 用于探测长度。
+///
+/// # Safety
+/// `rt` / `plugin_id` / `method` 非 null 且为 NUL 结尾 UTF-8 字符串；
+/// `out_buf` 可为 null，否则须指向至少 cap 字节可写内存。
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn moxsh_fabric_invoke(
+    rt: *mut fabric::FabricRuntime,
+    plugin_id: *const c_char,
+    method: *const c_char,
+    params_json: *const c_char,
+    out_buf: *mut c_char,
+    cap: usize,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if rt.is_null() {
+            return fabric::FABRIC_ERR_INVALID_ARG;
+        }
+        let id = match read_opt_cstr(plugin_id) {
+            Some(s) => s,
+            None => return fabric::FABRIC_ERR_INVALID_ARG,
+        };
+        let method = match read_opt_cstr(method) {
+            Some(s) => s,
+            None => return fabric::FABRIC_ERR_INVALID_ARG,
+        };
+        let params = if params_json.is_null() {
+            None
+        } else {
+            match read_opt_cstr(params_json) {
+                Some(s) => match fabric::JsonValue::parse(&s) {
+                    Ok(v) => Some(v),
+                    Err(_) => return fabric::FABRIC_ERR_INVALID_ARG,
+                },
+                None => return fabric::FABRIC_ERR_INVALID_ARG,
+            }
+        };
+        match (*rt).invoke(&id, &method, params) {
+            Ok(v) => write_cstr_buf(out_buf, cap, &v.to_string()),
+            Err(e) => fabric::error_code(&e),
+        }
+    })
+}
+
+/// 列出当前所有能力插槽（稳定顺序 JSON 数组）写入 out_buf。
+///
+/// # Safety
+/// `rt` 非 null；`out_buf` 可为 null 用于探测长度，否则须指向至少 cap 字节可写内存。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_fabric_list_slots(
+    rt: *mut fabric::FabricRuntime,
+    out_buf: *mut c_char,
+    cap: usize,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if rt.is_null() {
+            return fabric::FABRIC_ERR_INVALID_ARG;
+        }
+        let json = (*rt).list_slots().to_string();
+        let bytes = json.as_bytes();
+        let need = bytes.len() + 1;
+        if out_buf.is_null() {
+            return need as c_int;
+        }
+        if cap < need {
+            return 0;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
+        *out_buf.add(bytes.len()) = 0;
+        need as c_int
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,6 +1328,105 @@ mod tests {
             assert_eq!(moxsh_kernel_has_capability(vt.as_ptr()), 1);
             assert_eq!(moxsh_kernel_has_capability(bogus.as_ptr()), 0);
             assert_eq!(moxsh_kernel_has_capability(std::ptr::null()), 0);
+        }
+    }
+
+    /// MFP v1 C-ABI：create / null 安全 / 注册校验 / list_slots 探测 / destroy。
+    #[test]
+    fn fabric_cabi_lifecycle_and_null_safety() {
+        unsafe {
+            // 所有 C-ABI 入口都必须吞掉 null 而不 panic。
+            assert_eq!(
+                moxsh_fabric_register_manifest(std::ptr::null_mut(), std::ptr::null()),
+                fabric::FABRIC_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                moxsh_fabric_enable(std::ptr::null_mut(), std::ptr::null()),
+                fabric::FABRIC_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                moxsh_fabric_disable(std::ptr::null_mut(), std::ptr::null()),
+                fabric::FABRIC_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                moxsh_fabric_invoke(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0
+                ),
+                fabric::FABRIC_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                moxsh_fabric_list_slots(std::ptr::null_mut(), std::ptr::null_mut(), 0),
+                fabric::FABRIC_ERR_INVALID_ARG
+            );
+            moxsh_fabric_destroy(std::ptr::null_mut());
+
+            let rt = moxsh_fabric_create();
+            assert!(!rt.is_null());
+            let reserved = CString::new(
+                r#"{"id":"market.official","name":"x","version":"1","type":"plugin"}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                moxsh_fabric_register_manifest(rt, reserved.as_ptr()),
+                fabric::FABRIC_ERR_RESERVED_SLOT
+            );
+            let bad = CString::new("not-json").unwrap();
+            assert_eq!(
+                moxsh_fabric_register_manifest(rt, bad.as_ptr()),
+                fabric::FABRIC_ERR_BAD_MANIFEST
+            );
+            assert_eq!(
+                moxsh_fabric_register_manifest(rt, std::ptr::null()),
+                fabric::FABRIC_ERR_INVALID_ARG
+            );
+            let good = CString::new(
+                r#"{"id":"p","name":"x","version":"1","type":"plugin","contributes":[{"type":"theme","name":"glass"}]}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                moxsh_fabric_register_manifest(rt, good.as_ptr()),
+                fabric::FABRIC_OK
+            );
+
+            // 探测长度 → 分配 → 读出 → NUL 结尾校验 → 缓冲不足返回 0。
+            let need = moxsh_fabric_list_slots(rt, std::ptr::null_mut(), 0);
+            assert!(need > 1);
+            let mut buf = vec![0u8; need as usize];
+            assert_eq!(
+                moxsh_fabric_list_slots(rt, buf.as_mut_ptr() as *mut c_char, buf.len()),
+                need
+            );
+            let text = std::ffi::CStr::from_ptr(buf.as_ptr() as *const c_char)
+                .to_str()
+                .unwrap();
+            assert!(text.starts_with('[') && text.ends_with(']'), "{text}");
+            assert_eq!(text, "[]", "仅 register 未 enable 时插槽应为空");
+            let mut tiny = vec![0u8; 2];
+            assert_eq!(
+                moxsh_fabric_list_slots(rt, tiny.as_mut_ptr() as *mut c_char, tiny.len()),
+                0
+            );
+
+            // 未启用的插件 invoke → FAULTED（-4），且不 panic。
+            let pid = CString::new("missing").unwrap();
+            let method = CString::new("ping").unwrap();
+            assert_eq!(
+                moxsh_fabric_invoke(
+                    rt,
+                    pid.as_ptr(),
+                    method.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0
+                ),
+                fabric::FABRIC_ERR_FAULTED
+            );
+            moxsh_fabric_destroy(rt);
         }
     }
 }

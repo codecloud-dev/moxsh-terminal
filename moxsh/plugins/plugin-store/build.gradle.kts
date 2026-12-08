@@ -86,6 +86,9 @@ if (rawPublicKey.isNullOrBlank()) {
 dependencies {
     // 复用主 app 共享层（MoxPackage：.mox 验签/解压 native 封装）
     implementation(project(":shared"))
+    // 插件织物真实运行时：TerminalCore 暴露 moxsh_fabric_* JNI，外部语言插件由
+    // Rust 内核拉起并握手。terminal-core 无 project 依赖，加此边不成环。
+    implementation(project(":terminal-core"))
     // 复用全局液态玻璃组件库（GlassSurface/GlassTokens/...）
     implementation(project(":ui"))
     // 通过原生插件框架注册（D5 体系②，照 plugin-distro 模式）

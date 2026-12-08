@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,6 +22,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moxsh.ui.component.GlassSurface
@@ -68,8 +72,16 @@ fun SessionDrawer(
     onNew: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    /** P1 多会话管理：分组过滤、改组与断线恢复（由 SessionRegistry 驱动）。 */
+    groups: List<String> = emptyList(),
+    currentGroup: String? = null,
+    sessionGroups: Map<Long, String> = emptyMap(),
+    onGroupFilter: (String?) -> Unit = {},
+    onMoveGroup: (Long, String) -> Unit = { _, _ -> },
+    onReconnect: (Long) -> Unit = {},
 ) {
     var renaming by remember { mutableStateOf<MoxSession?>(null) }
+    var regrouping by remember { mutableStateOf<MoxSession?>(null) }
 
     Box(modifier.fillMaxSize()) {
         // 遮罩
@@ -106,6 +118,28 @@ fun SessionDrawer(
                 Text("${sessions.size} 个会话", color = GlassTokens.onGlassDim, fontSize = 11.sp)
             }
 
+            // 分组过滤条：「全部」+ 已注册分组（SessionRegistry.groups()）
+            if (groups.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(null to "全部").plus(groups.map { it to it }).forEach { (g, label) ->
+                        val active = currentGroup == g
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (active) Color(0xFF0A84FF).copy(alpha = 0.35f) else GlassTokens.surfaceTint)
+                                .border(1.dp, GlassTokens.stroke, RoundedCornerShape(999.dp))
+                                .clickable { onGroupFilter(g) }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(label, color = GlassTokens.onGlass, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(9.dp),
@@ -114,9 +148,12 @@ fun SessionDrawer(
                     SessionRow(
                         s = s,
                         active = s.id == activeId,
+                        group = sessionGroups[s.id].orEmpty(),
                         onSwitch = { onSwitch(s.id) },
                         onKill = { onKill(s.id) },
                         onRename = { renaming = s },
+                        onRegroup = { regrouping = s },
+                        onReconnect = { onReconnect(s.id) },
                     )
                 }
             }
@@ -177,6 +214,52 @@ fun SessionDrawer(
                 }
             }
         }
+
+        // 改组对话框：把会话移入 SessionRegistry 的分组（空串=移出分组）
+        regrouping?.let { target ->
+            var text by remember(target.id) { mutableStateOf(sessionGroups[target.id].orEmpty()) }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable { regrouping = null },
+                contentAlignment = Alignment.Center,
+            ) {
+                GlassSurface(
+                    Modifier.padding(24.dp).fillMaxWidth().clickable { },
+                    tint = GlassTokens.surfaceTint,
+                ) {
+                    Text("会话分组：${target.name}", color = GlassTokens.onGlass, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(1.dp, GlassTokens.stroke, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        BasicTextField(
+                            value = text,
+                            onValueChange = { text = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = GlassTokens.onGlass, fontSize = 14.sp),
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("留空表示移出分组；分组名会用于上方过滤条。", color = GlassTokens.onGlassDim, fontSize = 11.sp)
+                    Spacer(Modifier.height(14.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        GlassButton("取消") { regrouping = null }
+                        Spacer(Modifier.width(8.dp))
+                        GlassButton("确定", filled = true) {
+                            onMoveGroup(target.id, text.trim())
+                            regrouping = null
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -185,9 +268,12 @@ fun SessionDrawer(
 private fun SessionRow(
     s: MoxSession,
     active: Boolean,
+    group: String,
     onSwitch: () -> Unit,
     onKill: () -> Unit,
     onRename: () -> Unit,
+    onRegroup: () -> Unit,
+    onReconnect: () -> Unit,
 ) {
     val dead = s.exitCode != 0
     Row(
@@ -204,6 +290,7 @@ private fun SessionRow(
                 onClick = onSwitch,
                 onLongClick = onRename,
             )
+            .semantics { contentDescription = "会话 ${s.name}，点击切换，长按重命名" }
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -222,19 +309,39 @@ private fun SessionRow(
                 textDecoration = if (dead) TextDecoration.LineThrough else null,
             )
             Text(
-                "${ENV_LABEL[s.env]} · ${s.cwd}" + if (dead) " · 退出码 ${s.exitCode}" else "",
+                "${ENV_LABEL[s.env]} · ${s.cwd}" +
+                    (if (group.isNotBlank()) " · [$group]" else "") +
+                    if (dead) " · 退出码 ${s.exitCode}" else "",
                 color = GlassTokens.onGlassDim,
                 fontSize = 11.sp,
             )
+            Text(
+                "重命名 / 改组 / 断线恢复",
+                color = GlassTokens.onGlassDim,
+                fontSize = 9.sp,
+                modifier = Modifier
+                    .clickable { onRegroup() }
+                    .padding(top = 2.dp),
+            )
         }
         if (dead) {
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFFFF453A).copy(alpha = 0.12f))
-                    .clickable { onKill() }
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
-            ) { Text("结束", color = Color(0xFFFF6A5E), fontSize = 11.sp) }
+            Column(horizontalAlignment = Alignment.End) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF30D158).copy(alpha = 0.16f))
+                        .clickable { onReconnect() }
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                ) { Text("恢复", color = Color(0xFF30D158), fontSize = 11.sp) }
+                Spacer(Modifier.height(4.dp))
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFFFF453A).copy(alpha = 0.12f))
+                        .clickable { onKill() }
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                ) { Text("结束", color = Color(0xFFFF6A5E), fontSize = 11.sp) }
+            }
         } else {
             Box(
                 Modifier

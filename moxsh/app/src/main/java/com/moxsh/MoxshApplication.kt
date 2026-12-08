@@ -1,9 +1,9 @@
 package com.moxsh
 
 import android.app.Application
-import android.content.Intent
 import com.moxsh.auth.SessionStore
 import com.moxsh.cloud.CommandHistoryStore
+import com.moxsh.plugin.boot.BootKeepalive
 import com.moxsh.shared.BootstrapState
 import com.moxsh.shared.ExecutionEngine
 import com.moxsh.shared.ProotManager
@@ -35,15 +35,10 @@ class MoxshApplication : Application() {
     override fun onCreate() {
         super.onCreate()
 
-        // 前台保活（应用冷启动时进程处于前台，满足 FGS 启动限制；Service.onCreate 内 startForeground）
-        // P1 修复：插件 Receiver（Tasker/Boot/Widget）可从后台拉起本进程，此时
-        // startForegroundService 在 Android 12+ 抛 ForegroundServiceStartNotAllowedException
-        // 直接崩溃。防御性捕获并降级为普通 startService（后台场景只保泵不弹通知）。
-        runCatching {
-            startForegroundService(Intent(this, MoxshSessionService::class.java))
-        }.onFailure {
-            runCatching { startService(Intent(this, MoxshSessionService::class.java)) }
-        }
+        // P0 会话保活：冷启动时按用户在 BootGlassActivity 配置的开关决定是否拉起前台服务。
+        // BootKeepalive 内部处理后台拉起被 Android 12+ 拒绝时的降级（普通 startService），
+        // 避免插件 Receiver 从后台拉起进程时崩溃。
+        BootKeepalive.apply(this)
 
         // 插件宿主装配（D5 体系②）：内置原生玻璃插件注册 + 会话事件桥
         PluginManager.init(this)

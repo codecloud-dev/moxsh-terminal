@@ -25,6 +25,9 @@ class BootReceiver : BroadcastReceiver() {
         val appContext = context.applicationContext
         thread(name = "moxsh-boot-runner") {
             try {
+                // P0 会话保活：开机后先按用户开关恢复前台服务，再执行自启命令。
+                // 否则自启命令拉起的会话没有兜底泵，后台输出会丢。
+                BootKeepalive.apply(appContext)
                 val commands = BootCommandStore.load(appContext)
                 commands.forEach { line -> BootRouter.executeSafely(line) }
                 BootCommandStore.saveLastRun(appContext, commands.size)

@@ -10,11 +10,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.moxsh.ui.component.GlassBackdrop
 import com.moxsh.ui.component.GlassSurface
@@ -39,6 +42,8 @@ class BootGlassActivity : ComponentActivity() {
                 var commands by remember { mutableStateOf(BootCommandStore.load(ctx)) }
                 var input by remember { mutableStateOf("") }
                 var lastRun by remember { mutableStateOf(BootCommandStore.lastRunSummary(ctx)) }
+                // P0：会话保活开关，落 moxsh_prefs，宿主冷启动/开机据此决定是否拉起前台服务
+                var keepAlive by remember { mutableStateOf(BootKeepalive.enabled(ctx)) }
 
                 Box(Modifier.fillMaxSize().systemBarsPadding()) {
                     GlassBackdrop(performantBlur = true, modifier = Modifier.fillMaxSize())
@@ -51,12 +56,35 @@ class BootGlassActivity : ComponentActivity() {
                         )
                         Spacer(Modifier.height(12.dp))
 
-                        // ── 卡片 1：状态摘要 + 厂商豁免引导 ──
+                        // ── 卡片 1：状态摘要 + 保活开关 + 厂商豁免引导 ──
                         GlassSurface(Modifier.fillMaxWidth()) {
                             Text(
                                 lastRun ?: "尚未记录开机执行（重启一次后回看）",
                                 color = GlassTokens.onGlassDim,
                             )
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("会话保活（前台服务）", color = GlassTokens.onGlass)
+                                    Text(
+                                        "开启后后台持续驱动输出泵，输出不丢；关闭立即停止保活服务。",
+                                        color = GlassTokens.onGlassDim,
+                                    )
+                                }
+                                Switch(
+                                    checked = keepAlive,
+                                    onCheckedChange = {
+                                        keepAlive = it
+                                        BootKeepalive.setEnabled(ctx, it)
+                                    },
+                                    modifier = Modifier.semantics {
+                                        contentDescription = "会话保活开关"
+                                    },
+                                )
+                            }
                             Spacer(Modifier.height(10.dp))
                             OutlinedButton(onClick = {
                                 // 跳系统电池优化白名单页，降低 BOOT_COMPLETED 被厂商拦截概率

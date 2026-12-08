@@ -172,6 +172,62 @@ fun main() {
         check(Strings.get("sessions", "zh") == "会话" && Strings.get("sessions", "en") == "Sessions", "中英文切换")
     }
 
+    println("=== UI 入口依赖的新核心逻辑（保险箱多凭据 / 织物守卫 / SSH 契约）===")
+    run {
+        // 生产 AEAD（AES-256-GCM）经 CredentialVault 真实封包往返
+        val attrs = mapOf("model" to "test-device", "fp" to "buildfp")
+        val aead = AesGcmAead()
+        val dir = tmp("vaultstore")
+        val store = VaultStore(File(dir, "v.bin"), aead, attrs, iterations = 1_000)
+        check(store.verify("x") == UnlockResult.NO_VAULT, "空保险箱解锁返回 NO_VAULT")
+        check(store.create("pass") is VaultOutcome.Ok, "创建保险箱")
+        check(store.verify("pass") == UnlockResult.SUCCESS, "双因素正确解锁")
+        check(store.verify("wrong") == UnlockResult.WRONG_PASSPHRASE, "错误口令拒绝")
+        val wrongDevice = VaultStore(File(dir, "v.bin"), aead, mapOf("model" to "other"), 1_000)
+        check(wrongDevice.verify("pass") == UnlockResult.WRONG_DEVICE, "异设备拒绝")
+        check(store.add("pass", CredentialRecord("a", "GitHub", "u", "s3cret")) is VaultOutcome.Ok, "新增凭据")
+        check(store.add("pass", CredentialRecord("b", "服务器", "root", "pw")) is VaultOutcome.Ok, "新增第二条")
+        val listed = store.list("pass")
+        check(listed is VaultOutcome.Ok && listed.value.size == 2, "列出两条凭据")
+        check(store.remove("pass", "a") is VaultOutcome.Ok, "删除凭据")
+        val after = store.list("pass")
+        check(after is VaultOutcome.Ok && after.value.size == 1 && after.value[0].id == "b", "删除结果落盘")
+        check(store.exportEnvelope() != null, "导出封包")
+    }
+    run {
+        check(FabricProtocol.isReservedId("market.official"), "官方市场为保留 id")
+        check(FabricProtocol.isReservedSlot("command:market.official"), "保留插槽识别")
+        check(FabricProtocol.validateThirdParty("weather.py", emptyList()).isEmpty(), "第三方清单允许")
+        check(FabricProtocol.validateThirdParty("market.evil", emptyList()) == "ERR_RESERVED_SLOT", "伪造官方 id 拒绝")
+        check(FabricProtocol.validateThirdParty("x", listOf("tool:kernel.x")) == "ERR_RESERVED_SLOT", "替换内核槽位拒绝")
+        check(FabricProtocol.immutableSlot("market.official"), "官方市场 UI 灰化")
+        check(FabricProtocol.slotKey("ui", "settings", "settings") == "ui:settings", "UI 槽位键")
+    }
+    run {
+        // 用固定 blob 验证 SHA-256 指纹格式（与 Rust ssh.rs 同算法）
+        val blob = java.util.Base64.getEncoder().encodeToString("ssh-key-test-blob".toByteArray())
+        val fp = SshCrypto.fingerprint(blob)
+        check(fp != null && fp.startsWith("SHA256:") && fp.count { it == ':' } == 32, "主机指纹格式")
+        check(SshCrypto.decision(emptyList(), "example.com", "ssh-ed25519", blob) is TrustDecision.New, "首次连接为 New")
+        val known = KnownHost("example.com", "ssh-ed25519", blob, fp!!)
+        check(SshCrypto.decision(listOf(known), "example.com", "ssh-ed25519", blob) is TrustDecision.Trusted, "同指纹已信任")
+        val changed = SshCrypto.decision(listOf(known), "example.com", "ssh-ed25519",
+            java.util.Base64.getEncoder().encodeToString("other-key".toByteArray()))
+        check(changed is TrustDecision.Changed && changed.expected == fp, "密钥变更告警")
+
+        val dir = tmp("ssh")
+        val store = SshStore(dir)
+        val host = SshHost("prod", "生产机", "example.com", 2222, "deploy", "ed1")
+        check(host.valid() && store.addHost(host), "新增 SSH 主机")
+        check(store.hosts().single() == host, "主机往返")
+        check(store.addForward(ForwardRule("prod:web", ForwardKind.LOCAL, "127.0.0.1", 8080, "127.0.0.1", 80)), "新增本地转发")
+        check(store.addForward(ForwardRule("prod:socks", ForwardKind.DYNAMIC, "127.0.0.1", 1080)), "新增动态转发")
+        check(store.forwards("prod").size == 2 && store.forwards("other").isEmpty(), "转发按主机分组")
+        check(store.trust("example.com", "ssh-ed25519", blob) && store.opensshKnownFile.exists(), "首次信任落盘双格式")
+        val cmd = SshCommand.build(host, store.opensshKnownFile, store.keyDir, store.forwards("prod"))
+        check(cmd.contains("StrictHostKeyChecking=yes") && cmd.contains("-L") && cmd.contains("-D") && cmd.contains("2222"), "连接命令含转发与严格校验")
+    }
+
     println("=== 结果：$pass passed, $fail failed ===")
     if (fail > 0) System.exit(1)
 }

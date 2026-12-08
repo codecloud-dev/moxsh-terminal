@@ -212,6 +212,14 @@ class CloudStoreApi(
 object BuiltinCatalog {
 
     fun entries(): List<StoreEntry> = listOf(
+        // 信任锚（MFP §0）：官方市场是唯一不可替换/不可卸载条目，UI 灰化并说明。
+        StoreEntry(
+            id = "market.official", name = "官方市场", version = "1.0.0",
+            author = "moxsh", description = "内置信任锚：不可卸载、不可替换，其他插件可替换。",
+            type = "plugin", minAppVersion = "0.1.0",
+            permissions = emptyList(), price = 0.0, purchased = true,
+            sizeBytes = 0L, packageStatus = "planned",
+        ),
         StoreEntry(
             id = "float.terminal", name = "浮动终端", version = "1.2.0",
             author = "moxsh", description = "液态玻璃悬浮窗终端，可拖拽/多窗。",

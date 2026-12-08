@@ -1,6 +1,14 @@
 package com.moxsh.ui.settings
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.res.Configuration
+import android.os.Environment
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.border
@@ -11,6 +19,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,6 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
@@ -34,7 +45,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.moxsh.auth.EmailBindingStore
 import com.moxsh.auth.GitHubLogin
 import com.moxsh.auth.MoxAccount
@@ -43,11 +57,22 @@ import androidx.compose.ui.res.stringResource
 import com.moxsh.auth.SessionStore
 import com.moxsh.auth.UserProfileStore
 import com.moxsh.cloud.SyncClient
+import com.moxsh.plugin.boot.BootGlassActivity
+import com.moxsh.plugin.boot.BootKeepalive
+import com.moxsh.shared.core.AccessibilityPrefs
+import com.moxsh.shared.core.FontImport
+import com.moxsh.shared.core.LayoutStore
+import com.moxsh.shared.core.PaneState
+import com.moxsh.shared.core.Strings
+import com.moxsh.shared.core.ThemeBundle
 import com.moxsh.ui.component.GlassSurface
 import com.moxsh.ui.component.GlassTokens
+import com.moxsh.ui.widgets.GlassButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
 import kotlin.math.roundToInt
 
 // ---------------------------------------------------------------------------
@@ -61,6 +86,12 @@ object MoxshPrefs {
     private const val KEY_REALTIME_BLUR = "realtime_blur"   // true=开实时模糊（性能模式关）
     private const val KEY_MIRROR = "apt_mirror"
     private const val KEY_CLOUD_SYNC = "cloud_sync_enabled"   // 命令云同步开关（云同步 MVP）
+    private const val KEY_LOCALE = "ui_locale"                  // 中英切换（P2）
+    private const val KEY_REDUCED_MOTION = "reduced_motion"     // 降动效（P2 无障碍）
+    private const val KEY_HIGH_CONTRAST = "high_contrast"       // 高对比（P2 无障碍）
+    private const val KEY_TALKBACK = "talkback_hints"           // TalkBack contentDescription 提示
+    private const val KEY_FONT_PATH = "imported_font_path"      // 导入字体（P2）
+    private const val KEY_THEME_JSON = "imported_theme_json"    // 配色 JSON（P2）
 
     const val DEFAULT_FONT_SIZE = 14f
     val DEFAULT_ACCENT = 0xFF7CF9E5.toInt() // toInt() 非编译期常量，故 val（object 内等价用法）
@@ -99,6 +130,20 @@ object MoxshPrefs {
     /** 命令云同步开关（默认关：隐私优先，用户显式开启后才捕获命令历史）。 */
     fun cloudSync(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_CLOUD_SYNC, false)
     fun setCloudSync(ctx: Context, v: Boolean) { sp(ctx).edit().putBoolean(KEY_CLOUD_SYNC, v).apply() }
+
+    // ---- P2 无障碍 / 双语 / 外观导入 ----
+    fun locale(ctx: Context): String = sp(ctx).getString(KEY_LOCALE, "zh") ?: "zh"
+    fun setLocale(ctx: Context, v: String) { sp(ctx).edit().putString(KEY_LOCALE, v).apply() }
+    fun reducedMotion(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_REDUCED_MOTION, false)
+    fun setReducedMotion(ctx: Context, v: Boolean) { sp(ctx).edit().putBoolean(KEY_REDUCED_MOTION, v).apply() }
+    fun highContrast(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_HIGH_CONTRAST, false)
+    fun setHighContrast(ctx: Context, v: Boolean) { sp(ctx).edit().putBoolean(KEY_HIGH_CONTRAST, v).apply() }
+    fun talkBackHints(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_TALKBACK, true)
+    fun setTalkBackHints(ctx: Context, v: Boolean) { sp(ctx).edit().putBoolean(KEY_TALKBACK, v).apply() }
+    fun importedFont(ctx: Context): String = sp(ctx).getString(KEY_FONT_PATH, "") ?: ""
+    fun setImportedFont(ctx: Context, v: String) { sp(ctx).edit().putString(KEY_FONT_PATH, v).apply() }
+    fun importedTheme(ctx: Context): String = sp(ctx).getString(KEY_THEME_JSON, "") ?: ""
+    fun setImportedTheme(ctx: Context, v: String) { sp(ctx).edit().putString(KEY_THEME_JSON, v).apply() }
 }
 
 /**
@@ -112,7 +157,8 @@ internal fun GlassIconButton(text: String, onClick: () -> Unit) {
             .clip(CircleShape)
             .background(GlassTokens.surfaceTint)
             .border(1.dp, GlassTokens.stroke, CircleShape)
-            .clickable { onClick() },
+            .clickable { onClick() }
+            .semantics { contentDescription = text },
         contentAlignment = Alignment.Center,
     ) {
         Text(text, color = GlassTokens.onGlass)
@@ -142,7 +188,56 @@ fun SettingsScreen(
     onMirrorChange: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    /** P0/P1/P2 真实入口：由 MainActivity 打开对应覆盖层。 */
+    onOpenVault: () -> Unit = {},
+    onOpenSsh: () -> Unit = {},
+    onOpenPalette: () -> Unit = {},
+    /** P2 折叠屏：设置页改动分栏状态后回传宿主立即生效。 */
+    onPaneStateChange: (PaneState) -> Unit = {},
 ) {
+    // P0/P1/P2 新入口所需的本地状态（均为真实持久化，不是空壳）
+    val ctx = LocalContext.current
+    var locale by remember { mutableStateOf(MoxshPrefs.locale(ctx)) }
+    var reducedMotion by remember { mutableStateOf(MoxshPrefs.reducedMotion(ctx)) }
+    var highContrast by remember { mutableStateOf(MoxshPrefs.highContrast(ctx)) }
+    var talkBack by remember { mutableStateOf(MoxshPrefs.talkBackHints(ctx)) }
+    var keepAlive by remember { mutableStateOf(BootKeepalive.enabled(ctx)) }
+    val layoutStore = remember { LayoutStore(File(ctx.filesDir, "layout/pane.json")) }
+    var paneState by remember { mutableStateOf(layoutStore.load()) }
+    var fontPath by remember { mutableStateOf(MoxshPrefs.importedFont(ctx)) }
+    var themeJson by remember { mutableStateOf(MoxshPrefs.importedTheme(ctx)) }
+    var themeMessage by remember { mutableStateOf("") }
+
+    val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        ctx.contentResolver.openInputStream(uri)?.use { input ->
+            val header = ByteArray(4)
+            val n = input.read(header)
+            if (n == 4 && FontImport.sniff(header) != null) {
+                val dir = File(ctx.filesDir, "fonts").apply { mkdirs() }
+                val out = File(dir, "imported-${System.currentTimeMillis()}.ttf")
+                ctx.contentResolver.openInputStream(uri)?.use { src -> out.outputStream().use { src.copyTo(it) } }
+                MoxshPrefs.setImportedFont(ctx, out.absolutePath)
+                fontPath = out.absolutePath
+                Toast.makeText(ctx, "字体已导入并按魔数校验", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(ctx, "不是 TTF/OTF 字体（按文件头校验）", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val themePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val text = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+        val bundle = text?.let { ThemeBundle.fromJson(it) }
+        if (bundle != null) {
+            MoxshPrefs.setImportedTheme(ctx, bundle.toJson())
+            themeJson = bundle.toJson()
+            themeMessage = "已导入 ${bundle.colors.size} 个合法配色键"
+        } else {
+            themeMessage = "配色 JSON 无效（仅接受 #RRGGBB / #RRGGBBAA，白名单键）"
+        }
+    }
+
     Column(modifier.fillMaxSize().padding(12.dp)) {
         // 顶栏：返回 + 标题
         GlassSurface(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
@@ -364,6 +459,169 @@ fun SettingsScreen(
                     }
                 }
             }
+
+            // ---- P0/P1/P2 真实入口：保险箱 / SSH / 命令面板 / 开机自启与保活 ----
+            GlassSurface(Modifier.fillMaxWidth()) {
+                Text("核心能力入口", color = GlassTokens.onGlass)
+                Text(
+                    Strings.get("palette", locale) + "：全局快捷键 Ctrl+K 或此按钮打开；" +
+                        Strings.get("settings", locale) + "里的各入口均可直接点击。",
+                    color = GlassTokens.onGlassDim, fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton("凭据保险箱") { onOpenVault() }
+                    GlassButton("SSH 主机") { onOpenSsh() }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton(Strings.get("palette", locale)) { onOpenPalette() }
+                    GlassButton("开机自启 / 保活") {
+                        ctx.startActivity(Intent(ctx, BootGlassActivity::class.java))
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("会话保活开关", color = GlassTokens.onGlass)
+                        Text("关闭立即停止前台保活服务，重启后保持关闭。", color = GlassTokens.onGlassDim, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = keepAlive,
+                        onCheckedChange = { keepAlive = it; BootKeepalive.setEnabled(ctx, it) },
+                        modifier = Modifier.semantics { contentDescription = "会话保活开关" },
+                    )
+                }
+            }
+
+            // ---- P2 折叠屏 / 分栏（AdaptiveAppearance 状态机） ----
+            GlassSurface(Modifier.fillMaxWidth()) {
+                Text("大屏 / 折叠屏分栏", color = GlassTokens.onGlass)
+                Text(
+                    "折叠时退化为单栏但记住副会话；展开后恢复分栏与比例，会话分配不丢。",
+                    color = GlassTokens.onGlassDim, fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("启用分栏", color = GlassTokens.onGlassDim, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = paneState.split,
+                        onCheckedChange = {
+                            val next = paneState.copy(split = it)
+                            paneState = next
+                            layoutStore.save(next)
+                            onPaneStateChange(next)
+                        },
+                        modifier = Modifier.semantics { contentDescription = "分栏开关" },
+                    )
+                }
+                Text("副窗比例：${(paneState.ratio * 100).roundToInt()}%", color = GlassTokens.onGlassDim, fontSize = 11.sp)
+                Slider(
+                    value = paneState.ratio,
+                    onValueChange = {
+                        val next = paneState.copy(ratio = it.coerceIn(0.1f, 0.9f))
+                        paneState = next
+                        layoutStore.save(next)
+                        onPaneStateChange(next)
+                    },
+                    valueRange = 0.1f..0.9f,
+                )
+            }
+
+            // ---- P2 字体导入 / 配色 JSON 导入导出 ----
+            GlassSurface(Modifier.fillMaxWidth()) {
+                Text("字体与配色", color = GlassTokens.onGlass)
+                Text("按文件头魔数识别 TTF/OTF，不信任扩展名。", color = GlassTokens.onGlassDim, fontSize = 11.sp)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    if (fontPath.isBlank()) "未导入字体" else "已导入：${File(fontPath).name}",
+                    color = GlassTokens.onGlassDim, fontSize = 11.sp,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton("导入字体") { fontPicker.launch(arrayOf("*/*")) }
+                    GlassButton("导入配色") { themePicker.launch(arrayOf("application/json", "text/plain", "*/*")) }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    if (themeMessage.isNotBlank()) themeMessage
+                    else if (themeJson.isBlank()) "未导入配色 JSON" else "已保存配色：${themeJson.length} 字符",
+                    color = GlassTokens.onGlassDim, fontSize = 11.sp,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton("导出配色") {
+                        val out = File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "moxsh-theme.json")
+                        out.parentFile?.mkdirs()
+                        val json = themeJson.ifBlank { ThemeBundle(emptyMap()).toJson() }
+                        out.writeText(json)
+                        themeMessage = "已导出：${out.absolutePath}"
+                        Toast.makeText(ctx, "配色 JSON 已导出", Toast.LENGTH_SHORT).show()
+                    }
+                    GlassButton("应用配色") {
+                        val colors = ThemeBundle.fromJson(themeJson)?.colors
+                        val cursor = colors?.get("cursor")
+                        val argb = cursor?.removePrefix("#")?.toLongOrNull(16)
+                        if (argb != null) {
+                            onAccentChange((0xFF000000L or argb).toInt())
+                            themeMessage = "已应用 cursor 色为主题色"
+                        } else {
+                            themeMessage = "请先导入含合法 cursor 色的配色"
+                        }
+                    }
+                }
+            }
+
+            // ---- P2 无障碍与双语（AccessibilityPrefs / Strings） ----
+            GlassSurface(Modifier.fillMaxWidth()) {
+                Text("无障碍与语言", color = GlassTokens.onGlass)
+                Text(
+                    "TalkBack 提示会让关键控件带 contentDescription；降动效/高对比影响玻璃与动画偏好。",
+                    color = GlassTokens.onGlassDim, fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                listOf(
+                    Triple("TalkBack 提示", talkBack) { v: Boolean -> talkBack = v; MoxshPrefs.setTalkBackHints(ctx, v) },
+                    Triple("降动效", reducedMotion) { v: Boolean -> reducedMotion = v; MoxshPrefs.setReducedMotion(ctx, v) },
+                    Triple("高对比", highContrast) { v: Boolean -> highContrast = v; MoxshPrefs.setHighContrast(ctx, v) },
+                ).forEach { (label, checked, onChange) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(label, color = GlassTokens.onGlass, modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = checked,
+                            onCheckedChange = onChange,
+                            modifier = Modifier.semantics { contentDescription = label },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("界面语言", color = GlassTokens.onGlass)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("zh" to "中文", "en" to "English").forEach { (code, label) ->
+                        GlassButton(label, filled = locale == code) {
+                            locale = code
+                            MoxshPrefs.setLocale(ctx, code)
+                            val l = Locale(if (code == "en") "en" else "zh")
+                            Locale.setDefault(l)
+                            val cfg = Configuration(ctx.resources.configuration).apply { setLocale(l) }
+                            ctx.resources.updateConfiguration(cfg, ctx.resources.displayMetrics)
+                            findActivity(ctx)?.recreate()
+                        }
+                    }
+                }
+                Text(
+                    "当前：${Strings.get("sessions", locale)} / ${Strings.get("disconnect", locale)}",
+                    color = GlassTokens.onGlassDim, fontSize = 11.sp,
+                )
+            }
         }
     }
+}
+
+/** 从 Context 找到宿主 Activity：语言切换后需要 recreate 才能让 Android 资源重新加载。 */
+private fun findActivity(ctx: Context): Activity? {
+    var c = ctx
+    while (c is ContextWrapper) {
+        if (c is Activity) return c
+        c = c.baseContext
+    }
+    return null
 }

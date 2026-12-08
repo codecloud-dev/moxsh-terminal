@@ -26,6 +26,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moxsh.shared.MoxPackage
+import com.moxsh.shared.core.FabricProtocol
 import com.moxsh.ui.component.GlassSurface
 import com.moxsh.ui.component.GlassTokens
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +52,7 @@ private enum class StoreTab(val label: String, val typeFilter: String?) {
     Skill("技能", "skill"),
     Theme("主题", "theme"),
     Installed("已安装", null),
+    Fabric("外部插件", "fabric"),
 }
 
 /** type -> 徽章色块底色（玻璃卡上可读的柔和色）。 */
@@ -95,6 +97,29 @@ fun StoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     // 启停/卸载后 +1 触发已安装列表重组（数据源在 SharedPreferences/文件系统）。
     var installedTick by remember { mutableStateOf(0) }
     val installedIds = remember(installedTick) { StoreInstallManager.installedIds(context) }
+
+    // ---- 插件织物运行时（MFP v1）：优先真实 JNI（Rust 拉起外部子进程），
+    //      native 不可用时回退到本地假实现（仅持久化槽位，供无 native 环境自测）。
+    val fabric by remember {
+        mutableStateOf<FabricRuntimePort>(
+            JniFabricRuntime().takeIf { it.available } ?: LocalFabricRuntime(context)
+        )
+    }
+    var fabricMessage by remember { mutableStateOf("") }
+    var fabricTick by remember { mutableStateOf(0) }
+    val fabricRegistered = remember(fabricTick) { fabric.registered() }
+    /** 安装到织物：从已安装包目录读 plugin.json，按 runtime/entry/contributes 注册。 */
+    fun registerFabric(id: String) {
+        val dir = StoreInstallManager.installedDir(context, id)
+        val manifest = FabricManifestParser.fromPackageDir(dir)
+        if (manifest == null) {
+            fabricMessage = "$id 未提供 v2 plugin.json（v1 插件走旧加载路径）"
+            return
+        }
+        val result = fabric.install(manifest, dir)
+        fabricMessage = result.message
+        fabricTick++
+    }
 
     // 目录就绪后做一次合规核对：本地已装的漏洞/过期版本会被真实隔离停用
     // （reconcileInstalled 写隔离集；isEnabled 据此返回 false），并刷新列表以显示
@@ -214,7 +239,87 @@ fun StoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 8.dp),
             ) {
-                if (tab == StoreTab.Installed) {
+                if (tab == StoreTab.Fabric) {
+                    // ── MFP v1 外部语言插件：按 manifest runtime/entry/contributes 展示 ──
+                    item {
+                        GlassSurface(Modifier.fillMaxWidth()) {
+                            Text("插件织物（MFP v1）", color = GlassTokens.onGlass, fontSize = 15.sp)
+                            Text(
+                                "任何能读写 stdin/stdout 的进程都能当插件。清单 plugin.json 声明 " +
+                                    "runtime / entry / contributes；安装后注册能力插槽，卸载按撤销栈逆序恢复。",
+                                color = GlassTokens.onGlassDim, fontSize = 12.sp,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(fabricMessage.ifBlank { "已注册 ${fabricRegistered.size} 个外部插件" },
+                                color = GlassTokens.onGlassDim, fontSize = 11.sp)
+                        }
+                    }
+                    // 信任锚：官方市场条目灰化 + 说明，不可卸载/不可替换
+                    item {
+                        GlassSurface(Modifier.fillMaxWidth()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    Modifier.size(36.dp).clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFF666666)),
+                                    contentAlignment = Alignment.Center,
+                                ) { Text("官", color = Color.White) }
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("官方市场 · market.official", color = GlassTokens.onGlassDim, fontSize = 13.sp)
+                                    Text("信任锚（MFP §0）：不可卸载 / 不可替换，灰化展示。",
+                                        color = GlassTokens.onGlassDim, fontSize = 11.sp)
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            GlassStoreButton("不可卸载 / 不可替换", enabled = false, onClick = {})
+                        }
+                    }
+                    installedIds.forEach { id ->
+                        val dir = StoreInstallManager.installedDir(context, id)
+                        val manifest = FabricManifestParser.fromPackageDir(dir)
+                        if (manifest != null) {
+                            item {
+                                GlassSurface(Modifier.fillMaxWidth()) {
+                                    Text("${manifest.name} ${manifest.version}", color = GlassTokens.onGlass, fontSize = 14.sp)
+                                    Text("id=${manifest.id} · schema=${manifest.schemaVersion.ifBlank { "v1" }}",
+                                        color = GlassTokens.onGlassDim, fontSize = 11.sp)
+                                    Spacer(Modifier.height(6.dp))
+                                    Text("runtime：${manifest.runtime.ifBlank { "原生可执行文件" }}", color = GlassTokens.onGlassDim, fontSize = 12.sp)
+                                    Text("entry：${manifest.entry}", color = GlassTokens.onGlassDim, fontSize = 12.sp)
+                                    Text("权限：${manifest.permissions.joinToString("、").ifBlank { "无" }}",
+                                        color = GlassTokens.onGlassDim, fontSize = 11.sp)
+                                    Spacer(Modifier.height(6.dp))
+                                    Text("contributes（${manifest.contributes.size}）", color = GlassTokens.onGlass, fontSize = 12.sp)
+                                    manifest.contributes.forEach { c ->
+                                        Text("· ${c.display}", color = GlassTokens.onGlassDim, fontSize = 11.sp)
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    val registered = id in fabricRegistered
+                                    if (registered) {
+                                        GlassStoreButton("撤销注册（可逆）") {
+                                            val r = fabric.unregister(id)
+                                            fabricMessage = r.message; fabricTick++
+                                        }
+                                    } else {
+                                        GlassStoreButton("安装并注册到织物", filled = true) { registerFabric(id) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    fabricRegistered.filterNot { it in installedIds }.forEach { id ->
+                        item {
+                            GlassSurface(Modifier.fillMaxWidth()) {
+                                Text("已注册：$id", color = GlassTokens.onGlass, fontSize = 13.sp)
+                                Spacer(Modifier.height(6.dp))
+                                GlassStoreButton(if (FabricProtocol.immutableSlot(id)) "官方槽位 · 不可撤销" else "撤销注册",
+                                    enabled = !FabricProtocol.immutableSlot(id)) {
+                                    val r = fabric.unregister(id); fabricMessage = r.message; fabricTick++
+                                }
+                            }
+                        }
+                    }
+                } else if (tab == StoreTab.Installed) {
                     if (installedIds.isEmpty()) {
                         item {
                             GlassSurface(Modifier.fillMaxWidth()) {
@@ -314,9 +419,14 @@ fun StoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 body = "将删除安装目录 /data/data/com.moxsh/store/installed/$id/，其数据不可恢复。",
                 confirmText = "卸载",
                 onConfirm = {
-                    StoreInstallManager.uninstall(context, id)
+                    // 铁律：官方市场/内核保留槽位即便走到确认框也拒绝卸载。
+                    if (FabricProtocol.immutableSlot(id)) {
+                        fabricMessage = "ERR_RESERVED_SLOT：$id 不可卸载"
+                    } else {
+                        StoreInstallManager.uninstall(context, id)
+                        installedTick++
+                    }
                     pendingUninstall = null
-                    installedTick++
                 },
                 onDismiss = { pendingUninstall = null },
             )
@@ -385,6 +495,8 @@ internal fun StoreEntryCard(
     state: InstallState,
     onInstall: () -> Unit,
 ) {
+    // MFP §0 信任锚：官方市场条目灰化，任何覆盖/卸载入口都不提供。
+    val immutable = FabricProtocol.immutableSlot(entry.id)
     // 外层 Box 用来悬浮右上角的价格徽章。
     Box(Modifier.fillMaxWidth()) {
         GlassSurface(Modifier.fillMaxWidth().padding(top = 10.dp)) {
@@ -413,6 +525,10 @@ internal fun StoreEntryCard(
                             color = GlassTokens.onGlassDim, fontSize = 11.sp,
                         )
                     }
+                    if (immutable) {
+                        Text("官方信任锚 · 不可卸载 / 不可替换（灰化）",
+                            color = GlassTokens.onGlassDim, fontSize = 11.sp)
+                    }
                 }
                 // 类型徽章
                 Box(
@@ -431,12 +547,13 @@ internal fun StoreEntryCard(
                 // 未安装："一键安装"大按钮（玻璃材质占满整行）+ 卡内四阶段进度。
                 GlassStoreButton(
                     when {
+                        immutable -> "官方信任锚 · 不可替换"
                         state.running -> "安装中…"
                         !entry.installable -> entry.sizeLabel()
                         else -> "一键安装"
                     },
-                    enabled = !state.running && entry.installable,
-                    filled = entry.installable,
+                    enabled = !immutable && !state.running && entry.installable,
+                    filled = !immutable && entry.installable,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = onInstall,
                 )
@@ -542,9 +659,12 @@ private fun InstalledCard(
             Spacer(Modifier.width(6.dp))
             Switch(
                 checked = enabled && !quarantined,
-                enabled = !quarantined,
+                enabled = !quarantined && !FabricProtocol.immutableSlot(id),
                 onCheckedChange = { onToggle(it) },
             )
+        }
+        if (FabricProtocol.immutableSlot(id)) {
+            Text("官方信任锚：不可卸载 / 不可替换", color = GlassTokens.onGlassDim, fontSize = 11.sp)
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -559,7 +679,11 @@ private fun InstalledCard(
                 filled = quarantined || updatable,
                 onClick = onUpdate,
             )
-            GlassStoreButton("卸载", onClick = onUninstall)
+            GlassStoreButton(
+                if (FabricProtocol.immutableSlot(id)) "不可卸载" else "卸载",
+                enabled = !FabricProtocol.immutableSlot(id),
+                onClick = onUninstall,
+            )
         }
     }
 }

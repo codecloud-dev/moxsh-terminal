@@ -11,6 +11,19 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.2.1] - 2026-12-08
+
+### 新增
+
+- **插件织物运行时（MFP v1）**：`terminal-core/src/fabric.rs` 实现 NDJSON + JSON-RPC 2.0 子集、1 MiB 行上限、5s 握手超时、`SlotRegistry` 与可逆撤销栈；外部进程用任意语言（Python / Shell / Node…）经 stdio 注册 `tool`/`command`/`renderer`/`inference-backend` 等 10 类插槽，崩溃自动逆序撤销。`lib.rs` 暴露 7 个 `moxsh_fabric_*` C-ABI 供 Kotlin 侧接入。
+- **插件市场织物化**：商店经 `FabricRuntimeBridge` 拉起外部插件进程；`DistroPluginRegistrar` / `StorePluginRegistrar` 在 `PluginManager.init` 统一装配，玻璃卡片入口与织物插槽共用同一宿主。
+- **会话保活 / 密钥保险箱 / 命令面板**：`BootKeepalive.kt`、`VaultUi.kt`、`PaletteOverlay.kt` 接入真实启动入口与设置页。
+- **织物 JNI 真桥接**：`bridge.cpp` 转发 7 个 `moxsh_fabric_*` C-ABI 到 `TerminalCore`，新增 `JniFabricRuntime`（商店优先走真实内核，native 不可用时回退 `LocalFabricRuntime`）。清单注入 `packageRoot` 使相对 `entry` 解析到已安装目录，外部插件进程由 Rust 真正拉起、握手与撤销。
+
+### 版本
+
+- Android `versionName` 1.2.1 / `versionCode` 69；Rust crate `1.2.1`（小更新按约定 patch +1，合法 semver；Cargo 不接受前导零）。
+
 ## [Unreleased]
 
 ### 新增

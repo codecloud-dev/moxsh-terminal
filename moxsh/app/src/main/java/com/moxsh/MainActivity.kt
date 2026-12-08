@@ -38,16 +38,23 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moxsh.auth.LoginActivity
 import com.moxsh.plugin.distro.DistroManagerScreen
 import com.moxsh.shared.BootstrapState
 import com.moxsh.shared.ExecutionEngine
+import com.moxsh.shared.core.LayoutStore
+import com.moxsh.shared.core.PaneState
+import com.moxsh.shared.core.SessionRegistry
+import com.moxsh.shared.core.SshHost
 import com.moxsh.ui.ai.AiPanel
 import com.moxsh.ui.component.GlassBackdrop
 import com.moxsh.ui.component.GlassBottomBar
@@ -62,12 +69,15 @@ import com.moxsh.ui.containers.ResourceMonitorScreen
 import com.moxsh.ui.nav.MoxshBottomNav
 import com.moxsh.ui.nav.MoxshPage
 import com.moxsh.ui.onboarding.OnboardingWizard
+import com.moxsh.ui.palette.PaletteOverlay
+import com.moxsh.ui.ssh.SshHostsScreen
 import com.moxsh.ui.session.MoxSession
 import com.moxsh.ui.session.SessionDrawer
 import com.moxsh.ui.session.SessionEnv
 import com.moxsh.ui.settings.GlassIconButton
 import com.moxsh.ui.settings.MoxshPrefs
 import com.moxsh.ui.settings.SettingsScreen
+import com.moxsh.ui.settings.VaultScreen
 import com.moxsh.ui.terminal.CastReplay
 import com.moxsh.ui.terminal.CastReplayDialog
 import com.moxsh.ui.terminal.ExtraKeysEditorDialog
@@ -114,6 +124,21 @@ fun MoxshRoot() {
         mutableStateOf(userChoice?.let { !it } ?: !autoBlur)
     }
     var darkTheme by remember { mutableStateOf(true) }
+
+    // ---- P0/P1/P2 新入口状态 ----
+    var showPalette by remember { mutableStateOf(false) }
+    var showSsh by remember { mutableStateOf(false) }
+    var showVault by remember { mutableStateOf(false) }
+    // SSH 主机 id → 真实 PTY 会话 id（断连与列表状态用）
+    var sshConnected by remember { mutableStateOf(emptyMap<String, Long>()) }
+    // P1 多会话元数据注册表（命名/分组/断线恢复）
+    val sessionRegistry = remember { SessionRegistry() }
+    var registryTick by remember { mutableIntStateOf(0) }
+    var groupFilter by remember { mutableStateOf<String?>(null) }
+    // P2 折叠屏/分栏状态（AdaptiveAppearance 状态机）
+    val layoutStore = remember { LayoutStore(File(context.filesDir, "layout/pane.json")) }
+    var paneState by remember { mutableStateOf(layoutStore.load()) }
+    val folded = context.resources.configuration.smallestScreenWidthDp < 600
 
     LaunchedEffect(fontSizeSp) { MoxshPrefs.setFontSize(context, fontSizeSp) }
     LaunchedEffect(accent) { MoxshPrefs.setAccent(context, accent) }
@@ -162,16 +187,52 @@ fun MoxshRoot() {
             cwd: String = "~",
             cmd: String? = null,
         ) {
-            val id = if (cmd != null) {
-                ExecutionEngine.createSession(command = cmd, cols = 80, rows = 24)
-            } else {
-                ExecutionEngine.createSession(cols = 80, rows = 24)
-            }
+            val command = cmd ?: ExecutionEngine.DEFAULT_SHELL
+            val id = ExecutionEngine.createSession(command = command, cols = 80, rows = 24)
             if (id <= 0L) return
             sessions = sessions + MoxSession(id, name, env, cwd)
             activeId = id
             MoxshSessionService.uiOwnedSessions.add(id)
             ExecutionEngine.startPump(id) { frameTick++ }
+            // P1：登记会话元数据，供抽屉命名/分组/断线恢复使用
+            sessionRegistry.register(id, name, group = if (env == SessionEnv.CONTAINER) "容器" else "", command = command)
+            registryTick++
+        }
+
+        /** 断线恢复：用登记过的命令重建会话，保留原分组与历史。 */
+        fun reconnectSession(id: Long) {
+            val meta = sessionRegistry.get(id) ?: return
+            sessionRegistry.appendLine(id, "[${
+                java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+            }] 断线恢复")
+            val old = sessions.firstOrNull { it.id == id }
+            val newId = ExecutionEngine.createSession(command = meta.command, cols = 80, rows = 24)
+            if (newId <= 0L) return
+            sessionRegistry.register(newId, meta.name, meta.group, meta.command)
+            sessions = sessions.filterNot { it.id == id } +
+                MoxSession(newId, meta.name, old?.env ?: SessionEnv.NORMAL, old?.cwd ?: "~")
+            MoxshSessionService.uiOwnedSessions.remove(id)
+            MoxshSessionService.uiOwnedSessions.add(newId)
+            ExecutionEngine.destroySession(id)
+            ExecutionEngine.startPump(newId) { frameTick++ }
+            activeId = newId
+            registryTick++
+        }
+
+        /** SSH 连接：用 SshHostsScreen 构造好的真实 ssh 命令开 PTY 会话。 */
+        fun connectSsh(host: SshHost, command: String) {
+            val id = ExecutionEngine.createSession(command = command, cols = 80, rows = 24)
+            if (id <= 0L) return
+            val name = "SSH ${host.alias.ifBlank { host.hostname }}"
+            sessions = sessions + MoxSession(id, name, SessionEnv.NORMAL, host.hostname)
+            activeId = id
+            MoxshSessionService.uiOwnedSessions.add(id)
+            ExecutionEngine.startPump(id) { frameTick++ }
+            sshConnected = sshConnected + (host.id to id)
+            sessionRegistry.register(id, name, group = "SSH", command = command)
+            registryTick++
+            showSsh = false
+            page = MoxshPage.TERMINAL
         }
 
         /** 关闭会话：停泵 + 销毁 PTY，并切到相邻会话。 */
@@ -195,6 +256,14 @@ fun MoxshRoot() {
                 else -> next.first().id
             }
             ExecutionEngine.activeSessionId = activeId
+            sessionRegistry.remove(id)
+            sshConnected = sshConnected.filterValues { it != id }
+            registryTick++
+        }
+
+        fun disconnectSsh(hostId: String) {
+            sshConnected[hostId]?.let { id -> closeSession(id) }
+            sshConnected = sshConnected - hostId
         }
 
         fun switchSession(id: Long) {
@@ -212,6 +281,8 @@ fun MoxshRoot() {
             if (splitPanes) {
                 splitPanes = false
                 secondaryId = -1L
+                paneState = paneState.copy(split = false, secondaryId = -1L)
+                layoutStore.save(paneState)
                 return
             }
             val primary = activeId
@@ -226,10 +297,24 @@ fun MoxshRoot() {
                 ExecutionEngine.activeSessionId = primary
             }
             splitPanes = true
+            paneState = paneState.copy(split = true, secondaryId = secondaryId)
+            layoutStore.save(paneState)
         }
 
         fun renameSession(id: Long, name: String) {
             sessions = sessions.map { if (it.id == id) it.copy(name = name) else it }
+            sessionRegistry.rename(id, name)
+            registryTick++
+        }
+
+        fun moveSessionGroup(id: Long, group: String) {
+            sessionRegistry.moveToGroup(id, group)
+            registryTick++
+        }
+
+        // 设置页改动分栏状态后同步给终端页；小屏折叠时 LayoutStore 状态机退化为单栏
+        LaunchedEffect(paneState, folded) {
+            splitPanes = layoutStore.onFoldChanged(paneState, folded).split
         }
 
         fun toggleRecord() {
@@ -301,10 +386,15 @@ fun MoxshRoot() {
                         when (ev.key) {
                             Key.V -> showControl = true
                             Key.U -> { showAi = true; aiBadge = false }
+                            // P1 全局命令面板快捷键：Ctrl+K（无 Ctrl 时不拦截普通 k 输入）
+                            Key.K -> { if (ev.isCtrlPressed) showPalette = true }
                             Key.One -> page = MoxshPage.TERMINAL
                             Key.Two -> page = MoxshPage.CATALOG
                             Key.Three -> page = MoxshPage.SETTINGS
-                            Key.Escape -> { showControl = false; showAi = false; showDrawer = false }
+                            Key.Escape -> {
+                                showControl = false; showAi = false; showDrawer = false
+                                showPalette = false; showSsh = false
+                            }
                         }
                     }
                     false
@@ -333,6 +423,7 @@ fun MoxshRoot() {
                     onOpenControl = { showControl = true },
                     onOpenAccount = { context.startActivity(Intent(context, LoginActivity::class.java)) },
                     onOpenPlugins = { showPluginsTemp = true },
+                    onOpenSsh = { showSsh = true },
                     onNewSession = { newSession() },
                     splitPanes = splitPanes,
                     splitVertical = splitVertical,
@@ -380,6 +471,10 @@ fun MoxshRoot() {
                     mirror = mirror,
                     onMirrorChange = { mirror = it },
                     onBack = { page = MoxshPage.TERMINAL },
+                    onOpenVault = { showVault = true },
+                    onOpenSsh = { showSsh = true },
+                    onOpenPalette = { showPalette = true },
+                    onPaneStateChange = { paneState = it },
                 )
             }
 
@@ -391,14 +486,24 @@ fun MoxshRoot() {
 
             // ---- 覆盖层：会话抽屉 / 控制中心 / AI 面板 / 新手引导 ----
             if (showDrawer) {
+                val visibleSessions = if (groupFilter == null) sessions
+                else sessions.filter { sessionRegistry.get(it.id)?.group == groupFilter }
                 SessionDrawer(
-                    sessions = sessions,
+                    sessions = visibleSessions,
                     activeId = activeId,
                     onSwitch = { switchSession(it) },
                     onKill = { closeSession(it) },
                     onRename = { id, name -> renameSession(id, name) },
                     onNew = { newSession() },
                     onDismiss = { showDrawer = false },
+                    groups = remember(registryTick) { sessionRegistry.groups() },
+                    currentGroup = groupFilter,
+                    sessionGroups = remember(sessions, registryTick) {
+                        sessions.associate { it.id to (sessionRegistry.get(it.id)?.group.orEmpty()) }
+                    },
+                    onGroupFilter = { groupFilter = it },
+                    onMoveGroup = { id, group -> moveSessionGroup(id, group) },
+                    onReconnect = { reconnectSession(it) },
                 )
             }
             if (showControl) {
@@ -430,6 +535,35 @@ fun MoxshRoot() {
                     },
                     onDismiss = { showKeyEditor = false },
                 )
+            }
+
+            // ---- P1 命令面板（Ctrl+K）/ SSH 主机 / P0 凭据保险箱 ----
+            if (showPalette) {
+                PaletteOverlay(
+                    sessions = sessions,
+                    onDismiss = { showPalette = false },
+                    onPassthrough = { cmd -> sendToSession(activeId, cmd + "\r") },
+                    onClear = { sendToSession(activeId, "\u001b[H\u001b[2J") },
+                    onCompact = { sendToSession(activeId, "\u001b[H\u001b[2J\u001b[3J") },
+                    onLaunch = { entry ->
+                        if (entry.id.startsWith("session:")) {
+                            switchSession(entry.id.removePrefix("session:").toLongOrNull() ?: activeId)
+                        } else {
+                            sendToSession(activeId, entry.label.removePrefix("!") + "\r")
+                        }
+                    },
+                )
+            }
+            if (showSsh) {
+                SshHostsScreen(
+                    onBack = { showSsh = false },
+                    onConnect = { host, command -> connectSsh(host, command) },
+                    onDisconnect = { hostId -> disconnectSsh(hostId) },
+                    connectedHosts = sshConnected.keys.toSet(),
+                )
+            }
+            if (showVault) {
+                VaultScreen(onBack = { showVault = false })
             }
 
             // ---- 底部三页导航 ----
@@ -464,6 +598,7 @@ private fun TerminalPage(
     onOpenControl: () -> Unit,
     onOpenAccount: () -> Unit,
     onOpenPlugins: () -> Unit,
+    onOpenSsh: () -> Unit,
     onNewSession: () -> Unit,
     splitPanes: Boolean,
     splitVertical: Boolean,
@@ -510,6 +645,8 @@ private fun TerminalPage(
             GlassIconButton("👤") { onOpenAccount() }
             Spacer(Modifier.width(6.dp))
             GlassIconButton("✦") { onOpenPlugins() }
+            Spacer(Modifier.width(6.dp))
+            GlassIconButton("SSH") { onOpenSsh() }
             Spacer(Modifier.width(6.dp))
             GlassIconButton("💬") { onOpenAi() }
             Spacer(Modifier.width(6.dp))

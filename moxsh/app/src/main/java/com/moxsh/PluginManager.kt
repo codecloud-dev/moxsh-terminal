@@ -3,11 +3,13 @@ package com.moxsh
 import android.content.Context
 import com.moxsh.plugin.boot.BootPluginContract
 import com.moxsh.plugin.core.DemoGlassPlugin
+import com.moxsh.plugin.distro.DistroPluginRegistrar
 import com.moxsh.plugin.core.MoxshIpcClient
 import com.moxsh.plugin.core.PluginEvent
 import com.moxsh.plugin.core.PluginHost
 import com.moxsh.plugin.floating.FloatGlassPluginContract
 import com.moxsh.plugin.store.StoreInstallManager
+import com.moxsh.plugin.store.StorePluginRegistrar
 import com.moxsh.plugin.store.StoreRepository
 import com.moxsh.plugin.styling.StylePluginContract
 import com.moxsh.plugin.widget.WidgetPluginContract
@@ -62,6 +64,11 @@ object PluginManager {
         StylePluginContract.register(h)
         BootPluginContract.register(h)
         WidgetPluginContract.register(h)
+
+        // 图形化管理全家桶（发行版/包管理/资源监控/向导/容器画面）与插件商店入口。
+        // 两者都是宿主内的原生玻璃插件，注册后再由各自 Contract 渲染卡片入口。
+        DistroPluginRegistrar.registerAll(h)
+        StorePluginRegistrar.registerAll(h)
 
         // 运行环境就绪 → 发布 BootCompleted（插件经 PluginApi.events 感知）
         BootstrapState.onReady = { h.events.publish(PluginEvent.BootCompleted()) }
