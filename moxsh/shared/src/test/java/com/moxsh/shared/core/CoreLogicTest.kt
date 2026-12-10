@@ -195,12 +195,19 @@ fun main() {
         check(store.exportEnvelope() != null, "导出封包")
     }
     run {
+        // dsh 式：唯一不可替换的是官方市场；kernel.* / 官方 bundle 插槽均可被第三方替换。
         check(FabricProtocol.isReservedId("market.official"), "官方市场为保留 id")
-        check(FabricProtocol.isReservedSlot("command:market.official"), "保留插槽识别")
+        check(!FabricProtocol.isReservedId("kernel.renderer"), "kernel.* 不再是保留 id（官方功能可替换）")
+        check(FabricProtocol.isReservedSlot("provider:market.official"), "官方市场信任锚插槽保留")
+        check(!FabricProtocol.isReservedSlot("renderer:gpu"), "官方渲染器插槽可替换")
+        check(!FabricProtocol.isReservedSlot("command:clear"), "官方命令插槽可替换")
         check(FabricProtocol.validateThirdParty("weather.py", emptyList()).isEmpty(), "第三方清单允许")
         check(FabricProtocol.validateThirdParty("market.evil", emptyList()) == "ERR_RESERVED_SLOT", "伪造官方 id 拒绝")
-        check(FabricProtocol.validateThirdParty("x", listOf("tool:kernel.x")) == "ERR_RESERVED_SLOT", "替换内核槽位拒绝")
+        check(FabricProtocol.validateThirdParty("kernel.tool", emptyList()).isEmpty(), "kernel.* id 现在允许第三方使用")
+        check(FabricProtocol.validateThirdParty("x", listOf("renderer:gpu")).isEmpty(), "替换官方 bundle 插槽允许")
+        check(FabricProtocol.validateThirdParty("x", listOf("provider:market.official")) == "ERR_RESERVED_SLOT", "替换官方市场拒绝")
         check(FabricProtocol.immutableSlot("market.official"), "官方市场 UI 灰化")
+        check(!FabricProtocol.immutableSlot("kernel.renderer"), "官方功能 UI 不灰化（可替换）")
         check(FabricProtocol.slotKey("ui", "settings", "settings") == "ui:settings", "UI 槽位键")
     }
     run {

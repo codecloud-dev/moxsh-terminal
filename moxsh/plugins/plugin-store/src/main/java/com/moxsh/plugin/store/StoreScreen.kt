@@ -100,10 +100,10 @@ fun StoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
     // ---- 插件织物运行时（MFP v1）：优先真实 JNI（Rust 拉起外部子进程），
     //      native 不可用时回退到本地假实现（仅持久化槽位，供无 native 环境自测）。
+    // 与宿主能力路由器共享同一运行时实例（见 FabricRuntimeRegistry）——
+    // 商店里安装的插件，路由器能立即解析到 owner，替换才会真正生效。
     val fabric by remember {
-        mutableStateOf<FabricRuntimePort>(
-            JniFabricRuntime().takeIf { it.available } ?: LocalFabricRuntime(context)
-        )
+        mutableStateOf<FabricRuntimePort>(FabricRuntimeRegistry.get(context))
     }
     var fabricMessage by remember { mutableStateOf("") }
     var fabricTick by remember { mutableStateOf(0) }

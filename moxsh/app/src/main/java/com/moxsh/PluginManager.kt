@@ -2,6 +2,7 @@ package com.moxsh
 
 import android.content.Context
 import com.moxsh.plugin.boot.BootPluginContract
+import com.moxsh.plugin.core.CapabilityRouter
 import com.moxsh.plugin.core.DemoGlassPlugin
 import com.moxsh.plugin.distro.DistroPluginRegistrar
 import com.moxsh.plugin.core.MoxshIpcClient
@@ -45,6 +46,24 @@ object PluginManager {
     @Volatile
     private var instance: PluginHost? = null
 
+    /**
+     * 能力路由器（Consumer）：上层命令/主题/渲染器/后端只认稳定插槽 key，
+     * 由它决定走官方内置还是第三方插件——dsh 式「一切听插件」的宿主入口。
+     * 在 [init] 中装配；未初始化时为「全部走官方」的安全降级路由器。
+     */
+    @Volatile
+    private var _router: CapabilityRouter? = null
+    val router: CapabilityRouter
+        get() = _router ?: CapabilityRouter()
+
+    /** 供宿主把 JNI 织物的 owner 解析/插件调用注入路由器（native 不可用时保持降级）。 */
+    fun attachFabric(
+        resolveOwner: (slotKey: String) -> String?,
+        pluginInvoke: (pluginId: String, method: String, params: String?) -> String?,
+    ) {
+        _router = CapabilityRouter(resolveOwner, pluginInvoke)
+    }
+
     /** 启动期安全核对的独立作用域（IO；失败互不影响主流程）。 */
     private val securityScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -70,6 +89,21 @@ object PluginManager {
         DistroPluginRegistrar.registerAll(h)
         StorePluginRegistrar.registerAll(h)
 
+        // 把插件织物接到能力路由器：上层只认插槽 key，owner 来自共享 FabricRuntime。
+        // native 不可用时 resolveSlot 返回 null → 路由器安全降级为全部走官方内置。
+        val app = ctx.applicationContext
+        runCatching {
+            val fabric = com.moxsh.plugin.store.FabricRuntimeRegistry.get(app)
+            attachFabric(
+                resolveOwner = { key ->
+                    (fabric as? com.moxsh.plugin.store.JniFabricRuntime)?.resolveSlot(key)
+                },
+                pluginInvoke = { id, method, params ->
+                    (fabric as? com.moxsh.plugin.store.JniFabricRuntime)?.invoke(id, method, params)
+                },
+            )
+        }
+
         // 运行环境就绪 → 发布 BootCompleted（插件经 PluginApi.events 感知）
         BootstrapState.onReady = { h.events.publish(PluginEvent.BootCompleted()) }
 
@@ -78,7 +112,6 @@ object PluginManager {
         // 启动加载期安全核对：loadCatalog 永远含内置目录（离线可用）+ 签名云端目录，
         // 合并时取最严格策略；reconcileInstalled 据此停用本地已装的漏洞/过期版本。
         // 全程 runCatching 兜底，网络/文件异常都不影响宿主初始化，绝不让 CI/冷启动崩。
-        val app = ctx.applicationContext
         securityScope.launch {
             runCatching {
                 val catalog = StoreRepository.loadCatalog(app.cacheDir)

@@ -46,6 +46,9 @@ extern "C" {
     int   moxsh_fabric_invoke(void* rt, const char* plugin_id, const char* method,
                               const char* params_json, char* out_buf, size_t cap);
     int   moxsh_fabric_list_slots(void* rt, char* out_buf, size_t cap);
+    int   moxsh_fabric_resolve_slot(void* rt, const char* slot_key, char* out_buf, size_t cap);
+    int   moxsh_fabric_invoke_slot(void* rt, const char* slot_key, const char* method,
+                                   const char* params_json, char* out_buf, size_t cap);
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -405,4 +408,47 @@ Java_com_moxsh_core_TerminalCore_nativeFabricListSlots(JNIEnv* env, jobject, jlo
     if (got <= 0) return env->NewStringUTF("");
     buf.resize(static_cast<size_t>(got - 1)); // 去 NUL
     return env->NewStringUTF(buf.c_str());
+}
+
+// 倍增缓冲调用「按插槽调用」C-ABI，返回去 NUL 的 JSON；失败返回空串。
+static std::string fabric_invoke_slot(JNIEnv* env, void* rt, jstring key, jstring method, jstring params) {
+    const char* pk = env->GetStringUTFChars(key, nullptr);
+    const char* pm = env->GetStringUTFChars(method, nullptr);
+    const char* pp = params ? env->GetStringUTFChars(params, nullptr) : nullptr;
+    std::string out;
+    size_t cap = 4096;
+    for (int attempt = 0; attempt < 9; ++attempt) {
+        std::string buf(cap, '\0');
+        int n = moxsh_fabric_invoke_slot(rt, pk, pm, pp, buf.data(), buf.size());
+        if (n > 0) { out.assign(buf.data(), static_cast<size_t>(n - 1)); break; }
+        if (n != 0) break;
+        if (cap >= (1u << 20)) break;
+        cap *= 2;
+    }
+    env->ReleaseStringUTFChars(key, pk);
+    env->ReleaseStringUTFChars(method, pm);
+    if (params) env->ReleaseStringUTFChars(params, pp);
+    return out;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_moxsh_core_TerminalCore_nativeFabricResolveSlot(JNIEnv* env, jobject, jlong rt, jstring key) {
+    void* h = reinterpret_cast<void*>(rt);
+    const char* pk = env->GetStringUTFChars(key, nullptr);
+    int need = moxsh_fabric_resolve_slot(h, pk, nullptr, 0);
+    std::string out;
+    if (need > 0) {
+        std::string buf(static_cast<size_t>(need), '\0');
+        int got = moxsh_fabric_resolve_slot(h, pk, buf.data(), buf.size());
+        if (got > 0) out.assign(buf.data(), static_cast<size_t>(got - 1));
+    }
+    env->ReleaseStringUTFChars(key, pk);
+    return env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_moxsh_core_TerminalCore_nativeFabricInvokeSlot(JNIEnv* env, jobject, jlong rt,
+                                                       jstring key, jstring method, jstring params) {
+    std::string out = fabric_invoke_slot(env, reinterpret_cast<void*>(rt), key, method, params);
+    return env->NewStringUTF(out.c_str());
 }

@@ -82,6 +82,10 @@ class TerminalCore {
     external fun nativeFabricInvoke(rt: Long, pluginId: String, method: String, params: String?): String
     /** 列出全部能力插槽的 JSON 数组字符串。 */
     external fun nativeFabricListSlots(rt: Long): String
+    /** 解析插槽当前 owner（"bundle.official" 或第三方插件 id）；无实现为空串。 */
+    external fun nativeFabricResolveSlot(rt: Long, slotKey: String): String
+    /** 按插槽调用当前生效 provider；返回 JSON 字符串，失败为空串。 */
+    external fun nativeFabricInvokeSlot(rt: Long, slotKey: String, method: String, params: String?): String
 
     /** 打开一个终端会话；失败返回 null。 */
     fun open(command: String, cols: Int, rows: Int): Session? {

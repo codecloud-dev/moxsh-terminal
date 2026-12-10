@@ -8,7 +8,9 @@
 //! - 零外部依赖：JSON 解析器/序列化器在本文件内手写（crate 禁止引入 serde）。
 //! - 可逆副作用：每次 contribution 注册压入 [`UndoStack`]，禁用/崩溃时逆序撤销并恢复前任，
 //!   宿主不依赖插件自己清理（dsh Cordis 核心语义）。
-//! - 官方市场不可替换：`market.` / `kernel.` 前缀 id 与 replace 目标一律拒绝。
+//! - 唯一信任锚：官方插件市场 `market.*` 不可替换/卸载；**其余一切（含内核自带功能）
+//!   都是可被替换的插槽**。内核内置能力以官方默认 bundle 注册，第三方 `replace` 后
+//!   撤销即恢复官方实现（dsh「官方插件只是默认组合」语义）。
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -52,6 +54,29 @@ pub const CONTRIBUTION_TYPES: &[&str] = &[
     "inference-backend",
     "renderer",
     "provider",
+];
+
+/// 唯一信任锚：官方插件市场。除它以外，官方内置功能也是「默认 bundle」的插槽，
+/// 一律可被第三方插件替换，撤销后恢复（dsh 式「官方插件平起平坐」）。
+pub const OFFICIAL_MARKET_SLOT: &str = "provider:market.official";
+/// 官方默认 bundle 的 owner 标识：内核启动即注册，占据默认插槽，可被替换。
+pub const OFFICIAL_BUNDLE_OWNER: &str = "bundle.official";
+
+/// 官方默认 bundle 提供的能力插槽（`(类型, 名称, 描述)`）。
+/// 它们是终端的内置功能——命令、主题、渲染器、会话/推理后端等——
+/// 以「默认 provider」身份占据插槽，第三方插件可 replace 覆盖，撤销后自动恢复。
+pub const OFFICIAL_BUNDLE_SLOTS: &[(&str, &str, &str)] = &[
+    ("command", "clear", "清屏命令"),
+    ("command", "compact", "回滚区清理命令"),
+    ("theme", "glass", "液态玻璃主题"),
+    ("renderer", "gpu", "GPU 终端渲染器"),
+    ("renderer", "cpu", "CPU 终端渲染器"),
+    ("session-backend", "local-pty", "本地 PTY 会话后端"),
+    ("session-backend", "ssh", "SSH 会话后端"),
+    ("inference-backend", "llama-cpp", "本地 llama.cpp 推理后端"),
+    ("keybinding", "palette", "命令面板快捷键"),
+    ("ui", "palette", "命令面板 UI 区块"),
+    ("ui", "statusbar", "状态栏 UI 区块"),
 ];
 
 /// C-ABI 整数错误码（0 = 成功；-99 由 lib.rs 的 MOXSH_ERR_PANIC 保留）。
@@ -662,14 +687,17 @@ impl RpcResponse {
 
 // ══════════════════════════════ 清单 / 贡献 ══════════════════════════════
 
-/// 保留 id 前缀（协议 §0/§5）：官方市场与内核专用。
+/// 唯一保留 id 前缀（协议 §0/§5）：官方市场 `market.*` 是信任锚。
+/// `kernel.*` 已不再是保留前缀——内核自带功能改为「官方默认 bundle」注册进同一插槽表，
+/// 与第三方插件平起平坐、可被替换。仅保留 `market.` 保证市场本体永不被冒名/替换。
 pub fn is_reserved_id(id: &str) -> bool {
-    id.starts_with("market.") || id.starts_with("kernel.")
+    id.starts_with("market.")
 }
 
-/// replace 目标是否为保留插槽（含 `market.official` 信任锚）。
+/// replace 目标是否为保留插槽：$OFFICIAL_MARKET_SLOT 信任锚不可替换。
+/// 官方默认 bundle（`bundle.official` / `kernel.*`）的插槽**可以**被替换。
 pub fn is_reserved_slot(slot: &str) -> bool {
-    slot.split(':').any(is_reserved_id)
+    slot == OFFICIAL_MARKET_SLOT || slot.split(':').any(|p| p == "market.official")
 }
 
 /// `replace: true` 替换同 name 实现；`replace: "<slot-id>"` 替换指定实现。
@@ -748,6 +776,12 @@ impl Contribution {
             }),
             None => None,
         }
+    }
+
+    /// 实际写入插槽表的 key：显式 `replace: "renderer:gpu"` 时必须写入目标 key，
+    /// 否则「替换」只通过校验却注册到自己的名字上（旧 bug：官方实现并未被替换）。
+    pub fn target_key(&self) -> String {
+        self.replace_key().unwrap_or_else(|| self.slot_key())
     }
 }
 
@@ -1385,6 +1419,8 @@ impl Default for FabricRuntime {
 }
 
 impl FabricRuntime {
+    /// 空运行时（不预装官方 bundle）：供单元测试从干净插槽表验证注册/撤销语义。
+    /// 生产入口请用 [FabricRuntime::with_official_bundle]。
     pub fn new() -> Self {
         Self {
             plugins: HashMap::new(),
@@ -1393,6 +1429,43 @@ impl FabricRuntime {
             audit: Arc::new(Mutex::new(Vec::new())),
             granted: HashMap::new(),
             handshake_timeout: HANDSHAKE_TIMEOUT,
+        }
+    }
+
+    /// 生产运行时：预装官方默认 bundle（内置功能作为可替换插槽的默认实现）。
+    pub fn with_official_bundle() -> Self {
+        let mut rt = Self::new();
+        rt.install_official_bundle();
+        rt
+    }
+
+    /// 安装官方默认 bundle：把终端内置功能注册为插槽的默认 provider。
+    ///
+    /// 这是 dsh「一切皆插件」的关键落地：内置命令/主题/渲染器/后端不再是写死的
+    /// 特权代码，而是与第三方平起平坐的插槽实现。它们纳入同一个撤销栈——
+    /// 第三方 `replace` 后 disable 即自动恢复官方实现，无需宿主特判。
+    /// 官方 bundle 不入 `plugins` 表（无进程），因此不可被 enable/disable/invoke。
+    fn install_official_bundle(&mut self) {
+        for &(ctype, name, title) in OFFICIAL_BUNDLE_SLOTS {
+            let key = format!("{ctype}:{name}");
+            let contribution = Contribution {
+                ctype: ctype.to_string(),
+                name: name.to_string(),
+                title: Some(title.to_string()),
+                schema: None,
+                command: None,
+                slot: None,
+                keybinding: None,
+                replace: None,
+            };
+            // 官方默认实现直接写入注册表，不压撤销栈（它永远存在，是回滚的终点）。
+            self.slots.register(
+                key,
+                SlotEntry {
+                    contribution,
+                    owner: OFFICIAL_BUNDLE_OWNER.to_string(),
+                },
+            );
         }
     }
 
@@ -1526,7 +1599,9 @@ impl FabricRuntime {
         }
 
         for c in contributes {
-            let key = c.slot_key();
+            // 写入目标 key：显式 replace 落到被替换的插槽上（如 renderer:gpu），
+            // 让官方默认实现真正被覆盖；撤销时 previous 就是官方 entry，逆序恢复。
+            let key = c.target_key();
             let previous = self.slots.register(
                 key.clone(),
                 SlotEntry {
@@ -1653,6 +1728,46 @@ impl FabricRuntime {
         }
     }
 
+    /// 解析插槽当前生效的实现（Consumer 角色）：上层（命令面板/主题/渲染器/
+    /// 会话与推理后端）据此决定调用哪个 provider，只认稳定的插槽 key。
+    pub fn resolve_slot(&self, slot_key: &str) -> Option<SlotEntry> {
+        self.slots.get(slot_key).cloned()
+    }
+
+    /// 当前谁在提供服务：官方默认 bundle，还是某个第三方插件 id。
+    /// `None` 表示插槽尚无任何实现。
+    pub fn slot_owner(&self, slot_key: &str) -> Option<String> {
+        self.slots.get(slot_key).map(|e| e.owner.clone())
+    }
+
+    /// 按插槽调用当前生效 provider——「一切听插件」的核心入口。
+    ///
+    /// - 官方默认 bundle 占据时：回 `{official:true,...}`，由宿主走内置实现；
+    /// - 已被第三方替换：转发到该插件进程执行 method；
+    /// - 无实现：`ERR_NOT_FOUND`。
+    ///
+    /// 这正是 dsh 的 Service Definition / Provider / Consumer 三角色：
+    /// 上层只依赖插槽 key（稳定接口），不关心背后是官方还是哪个插件。
+    pub fn invoke_slot(
+        &mut self,
+        slot_key: &str,
+        method: &str,
+        params: Option<JsonValue>,
+    ) -> Result<JsonValue, FabricError> {
+        let entry = self
+            .resolve_slot(slot_key)
+            .ok_or_else(|| FabricError::new("ERR_NOT_FOUND", format!("插槽不存在：{slot_key}")))?;
+        if entry.owner == OFFICIAL_BUNDLE_OWNER {
+            return Ok(JsonValue::obj(vec![
+                ("official", JsonValue::Bool(true)),
+                ("type", JsonValue::string(entry.contribution.ctype.clone())),
+                ("name", JsonValue::string(entry.contribution.name.clone())),
+                ("slot", JsonValue::string(slot_key.to_string())),
+            ]));
+        }
+        self.invoke(&entry.owner, method, params)
+    }
+
     pub fn list_slots(&self) -> JsonValue {
         self.slots.to_json()
     }
@@ -1709,10 +1824,7 @@ mod tests {
             PathBuf::from("/data/data/com.moxsh/files/x/main.py")
         );
         // 绝对路径不受 packageRoot 影响。
-        assert_eq!(
-            m.resolve_entry("/bin/sh"),
-            PathBuf::from("/bin/sh")
-        );
+        assert_eq!(m.resolve_entry("/bin/sh"), PathBuf::from("/bin/sh"));
         // 未注入 packageRoot 时退回旧行为。
         let m2 = PluginManifest::from_json_str(
             r#"{"id":"y","name":"Y","version":"1.0.0","entry":"main.py"}"#,
@@ -1837,11 +1949,12 @@ mod tests {
     #[test]
     fn manifest_validation_and_reserved_ids() {
         assert!(is_reserved_id("market.official"));
-        assert!(is_reserved_id("kernel.renderer"));
+        // dsh 式：kernel.* 不再保留，官方功能是可替换的 bundle 插槽。
+        assert!(!is_reserved_id("kernel.renderer"));
         assert!(!is_reserved_id("weather.py"));
-        assert!(is_reserved_slot("market.official"));
-        assert!(is_reserved_slot("tool:market.official"));
-        assert!(is_reserved_slot("kernel.renderer"));
+        assert!(is_reserved_slot(OFFICIAL_MARKET_SLOT));
+        assert!(is_reserved_slot("provider:market.official"));
+        assert!(!is_reserved_slot("renderer:gpu"));
         assert!(!is_reserved_slot("command:clear"));
 
         let reserved = PluginManifest::from_json_str(
@@ -1983,9 +2096,10 @@ mod tests {
             rt.disable("market.official").unwrap_err().code,
             ERR_RESERVED_SLOT
         );
+        // kernel.* 已不再是保留 id：未注册的插件返回 BAD_MANIFEST，而非 RESERVED。
         assert_eq!(
             rt.enable("kernel.renderer").unwrap_err().code,
-            ERR_RESERVED_SLOT
+            ERR_BAD_MANIFEST
         );
         assert_eq!(
             rt.register_manifest_json(r#"{"id":"p"}"#).unwrap_err().code,
@@ -1994,12 +2108,68 @@ mod tests {
     }
 
     #[test]
-    fn list_slots_is_stable_json() {
+    fn official_bundle_occupies_default_slots_and_is_replaceable() {
+        let mut rt = FabricRuntime::with_official_bundle();
+        // 官方 bundle 已占据内置功能插槽。
+        assert_eq!(
+            rt.slot_owner("command:clear").as_deref(),
+            Some(OFFICIAL_BUNDLE_OWNER)
+        );
+        assert_eq!(
+            rt.slot_owner("renderer:gpu").as_deref(),
+            Some(OFFICIAL_BUNDLE_OWNER)
+        );
+        assert!(
+            rt.list_slots().as_array().map(|a| a.len()).unwrap_or(0) >= OFFICIAL_BUNDLE_SLOTS.len()
+        );
+
+        // 官方 bundle 实现通过 invoke_slot 被识别为「走内置」。
+        let builtin = rt.invoke_slot("command:clear", "run", None).unwrap();
+        assert_eq!(builtin.get("official"), Some(&JsonValue::Bool(true)));
+    }
+
+    #[test]
+    fn third_party_replaces_official_slot_and_undo_restores() {
         let mut rt = FabricRuntime::new();
+        // 第三方 manifest 用 replace 指向官方 renderer:gpu 插槽。
         rt.register_manifest_json(
-            r#"{"id":"p","name":"x","version":"1","type":"plugin","contributes":[{"type":"theme","name":"glass"}]}"#,
+            r#"{"schemaVersion":"2.0","id":"my-renderer","name":"我的渲染器","version":"1.0.0","type":"plugin","runtime":"python3","entry":"main.py","contributes":[{"type":"renderer","name":"mygpu","replace":"renderer:gpu"}]}"#,
         )
         .unwrap();
-        assert_eq!(rt.list_slots(), JsonValue::Arr(vec![]));
+        // 用本地 shell 插件占位以触发真实 enable；这里只验证撤销栈对官方 entry 的恢复，
+        // 直接测 SlotRegistry 层（进程生命周期在集成测覆盖）。
+        let mut registry = SlotRegistry::new();
+        let mut undo = UndoStack::new();
+        // 预置官方实现
+        let official = SlotEntry {
+            contribution: Contribution::from_json(
+                &JsonValue::parse(r#"{"type":"renderer","name":"gpu","title":"官方 GPU"}"#)
+                    .unwrap(),
+            )
+            .unwrap(),
+            owner: OFFICIAL_BUNDLE_OWNER.to_string(),
+        };
+        registry.register("renderer:gpu".into(), official.clone());
+        let prev = registry
+            .register(
+                "renderer:gpu".into(),
+                SlotEntry {
+                    contribution: Contribution::from_json(
+                        &JsonValue::parse(r#"{"type":"renderer","name":"gpu","replace":true}"#)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                    owner: "third.party".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(prev.owner, OFFICIAL_BUNDLE_OWNER);
+        undo.push_replaced("third.party", "renderer:gpu", prev);
+        assert_eq!(registry.get("renderer:gpu").unwrap().owner, "third.party");
+        undo.undo("third.party", &mut registry);
+        assert_eq!(
+            registry.get("renderer:gpu").unwrap().owner,
+            OFFICIAL_BUNDLE_OWNER
+        );
     }
 }

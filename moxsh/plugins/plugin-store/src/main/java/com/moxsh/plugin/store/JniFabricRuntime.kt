@@ -81,6 +81,24 @@ class JniFabricRuntime : FabricRuntimePort {
     /** 当前全部能力插槽的 JSON 数组文本。 */
     fun listSlots(): String = if (available) core.nativeFabricListSlots(rt) else "[]"
 
+    /**
+     * 解析插槽当前 owner：返回 `"bundle.official"`（官方默认实现）或第三方插件 id，
+     * 插槽无实现返回 null。上层据此决定是走内置还是把调用转给插件。
+     */
+    fun resolveSlot(slotKey: String): String? {
+        if (!available) return null
+        return core.nativeFabricResolveSlot(rt, slotKey).takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * 按插槽调用当前生效 provider。官方默认返回 `{"official":true,...}`（宿主走内置），
+     * 第三方替换后转发到插件进程。失败返回 null。
+     */
+    fun invokeSlot(slotKey: String, method: String, params: String? = null): String? {
+        if (!available) return null
+        return core.nativeFabricInvokeSlot(rt, slotKey, method, params).takeIf { it.isNotBlank() }
+    }
+
     /** 释放运行时（回收全部插件子进程）；调用后本实例不可再用。 */
     fun destroy() {
         if (available) core.nativeFabricDestroy(rt)

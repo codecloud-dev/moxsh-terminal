@@ -1067,7 +1067,7 @@ pub unsafe extern "C" fn moxsh_kernel_has_capability(name: *const c_char) -> c_i
 #[no_mangle]
 pub unsafe extern "C" fn moxsh_fabric_create() -> *mut fabric::FabricRuntime {
     ffi_guard_ex(
-        || Box::into_raw(Box::new(fabric::FabricRuntime::new())),
+        || Box::into_raw(Box::new(fabric::FabricRuntime::with_official_bundle())),
         std::ptr::null_mut(),
     )
 }
@@ -1236,10 +1236,89 @@ pub unsafe extern "C" fn moxsh_fabric_list_slots(
     })
 }
 
+/// 解析插槽当前 owner（"bundle.official" 或第三方插件 id）写入 out_buf；无实现写空串。
+///
+/// # Safety
+/// `rt` / `slot_key` 非 null NUL 结尾 UTF-8；`out_buf` 可 null 探测长度，否则至少 cap 字节。
+#[no_mangle]
+pub unsafe extern "C" fn moxsh_fabric_resolve_slot(
+    rt: *mut fabric::FabricRuntime,
+    slot_key: *const c_char,
+    out_buf: *mut c_char,
+    cap: usize,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if rt.is_null() {
+            return fabric::FABRIC_ERR_INVALID_ARG;
+        }
+        let key = match read_opt_cstr(slot_key) {
+            Some(s) => s,
+            None => return fabric::FABRIC_ERR_INVALID_ARG,
+        };
+        let owner = (*rt).slot_owner(&key).unwrap_or_default();
+        let bytes = owner.as_bytes();
+        let need = bytes.len() + 1;
+        if out_buf.is_null() {
+            return need as c_int;
+        }
+        if cap < need {
+            return 0;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, bytes.len());
+        *out_buf.add(bytes.len()) = 0;
+        need as c_int
+    })
+}
+
+/// 按插槽调用当前生效 provider（官方默认返回 `{official:true,...}`，第三方转发到进程）。
+/// 结果 JSON 写入 out_buf；语义与 moxsh_fabric_invoke 相同（缓冲探测/倍增）。
+///
+/// # Safety
+/// 同 moxsh_fabric_invoke，另 `slot_key` 非 null NUL 结尾 UTF-8。
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn moxsh_fabric_invoke_slot(
+    rt: *mut fabric::FabricRuntime,
+    slot_key: *const c_char,
+    method: *const c_char,
+    params_json: *const c_char,
+    out_buf: *mut c_char,
+    cap: usize,
+) -> c_int {
+    ffi_guard(|| unsafe {
+        if rt.is_null() {
+            return fabric::FABRIC_ERR_INVALID_ARG;
+        }
+        let key = match read_opt_cstr(slot_key) {
+            Some(s) => s,
+            None => return fabric::FABRIC_ERR_INVALID_ARG,
+        };
+        let method = match read_opt_cstr(method) {
+            Some(s) => s,
+            None => return fabric::FABRIC_ERR_INVALID_ARG,
+        };
+        let params = if params_json.is_null() {
+            None
+        } else {
+            match read_opt_cstr(params_json) {
+                Some(s) => match fabric::JsonValue::parse(&s) {
+                    Ok(v) => Some(v),
+                    Err(_) => return fabric::FABRIC_ERR_INVALID_ARG,
+                },
+                None => return fabric::FABRIC_ERR_INVALID_ARG,
+            }
+        };
+        match (*rt).invoke_slot(&key, &method, params) {
+            Ok(v) => write_cstr_buf(out_buf, cap, &v.to_string()),
+            Err(e) => fabric::error_code(&e),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
 
     /// P0 回归：moxsh_resize 必须像 moxsh_open_pty 一样钳制尺寸。
     /// rows=0 在 Screen::resize 里触发 `rows - 1` 下溢（debug panic 被 ffi_guard
@@ -1405,7 +1484,46 @@ mod tests {
                 .to_str()
                 .unwrap();
             assert!(text.starts_with('[') && text.ends_with(']'), "{text}");
-            assert_eq!(text, "[]", "仅 register 未 enable 时插槽应为空");
+            // 生产 create 预装官方默认 bundle；仅 register 未 enable 时不会有第三方 owner。
+            assert!(text.contains("bundle.official"), "应含官方默认 bundle");
+            assert!(
+                !text.contains("\"owner\":\"third\""),
+                "未 enable 不应出现第三方 owner"
+            );
+            // 新增：resolve_slot / invoke_slot 新 C-ABI 的 null 安全与官方默认路由。
+            let rk = CString::new("renderer:gpu").unwrap();
+            let rbuf = [0u8; 64];
+            let rneed = moxsh_fabric_resolve_slot(rt, rk.as_ptr(), std::ptr::null_mut(), 0);
+            assert!(rneed > 0, "renderer:gpu 应有官方 owner");
+            let mut rbuf = rbuf;
+            moxsh_fabric_resolve_slot(
+                rt,
+                rk.as_ptr(),
+                rbuf.as_mut_ptr() as *mut c_char,
+                rbuf.len(),
+            );
+            assert_eq!(
+                CStr::from_ptr(rbuf.as_ptr() as *const c_char)
+                    .to_str()
+                    .unwrap(),
+                fabric::OFFICIAL_BUNDLE_OWNER
+            );
+            let im = CString::new("run").unwrap();
+            let ibuf = [0u8; 256];
+            let mut ibuf = ibuf;
+            let ineed = moxsh_fabric_invoke_slot(
+                rt,
+                rk.as_ptr(),
+                im.as_ptr(),
+                std::ptr::null(),
+                ibuf.as_mut_ptr() as *mut c_char,
+                ibuf.len(),
+            );
+            assert!(ineed > 0);
+            assert!(CStr::from_ptr(ibuf.as_ptr() as *const c_char)
+                .to_str()
+                .unwrap()
+                .contains("\"official\":true"));
             let mut tiny = vec![0u8; 2];
             assert_eq!(
                 moxsh_fabric_list_slots(rt, tiny.as_mut_ptr() as *mut c_char, tiny.len()),

@@ -11,6 +11,27 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.2.2] - 2026-12-10
+
+### 新增
+
+- **dsh 式「一切皆插件」落地**：官方内置能力改为 `bundle.official` 默认 bundle，注册进与第三方插件相同的插槽表；除 `market.official` 市场信任锚外，渲染器、会话后端、推理后端、主题、命令、UI 等官方功能均可被第三方插件替换，禁用/崩溃后由撤销栈自动恢复官方实现。
+- **Consumer 层接线**：Rust 新增 `resolve_slot()` / `slot_owner()` / `invoke_slot()`，C-ABI 新增 `moxsh_fabric_resolve_slot` / `moxsh_fabric_invoke_slot`，Kotlin 新增 `CapabilityRouter` 与 `FabricRuntimeRegistry`，宿主上层只认插槽 key，不再关心背后是官方 bundle 还是第三方插件。
+
+### 变更
+
+- `kernel.*` 不再是保留前缀；唯一不可替换的信任锚收敛为 `market.official`。MFP v1 清单校验、打包校验、插件商店策略与协议文档同步。
+- `replace` 从「仅校验通过」修正为真正写入目标插槽；`FabricRuntime::with_official_bundle()` 成为生产入口，商店与宿主共享同一运行时实例。
+
+### 验证
+
+- Rust：152 单测 + 9 集成测全绿；Kotlin：`compileDebugKotlin` BUILD SUCCESSFUL；JVM core logic：98 通过 / 0 失败。
+- 联动 `moxsh-plugins` 1.2.0：50 个插件、六套校验与 50 个 `.mox` 包校验全绿。
+
+### 版本
+
+- Android `versionName` 1.2.2 / `versionCode` 70；Rust crate `1.2.2`。
+
 ## [1.2.1] - 2026-12-08
 
 ### 新增
