@@ -37,6 +37,10 @@ pub mod session;
 /// SSH 远程主机核心逻辑（主机/转发/known_hosts/Ed25519 密钥管理）。
 pub mod ssh;
 
+// Android 构建时由 build.rs 生成，显式持有 C++ JNI 桥的入口符号，
+// 防止 release strip / --gc-sections 把未被 Rust 直接引用的 Java_* 函数回收。
+include!(concat!(env!("OUT_DIR"), "/jni_keep.rs"));
+
 use std::os::raw::{c_char, c_int};
 
 use session::TerminalSession;

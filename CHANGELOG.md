@@ -11,6 +11,22 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.2.3] - 2026-12-11
+
+### 修复
+
+- **装上即用链真闭环**：`app/src/main/assets/` 下四套 ABI 的 `bootstrap-*.zip` 全部替换为 Termux 官方 `bootstrap-2026.09.20-r1+apt.android-7` 产物，逐包 SHA-256 与 `BootstrapInstaller.TERMUX_SHA256` 对齐。此前内置包摘要不匹配，阶段 0 校验失败后才会走网络下载；无 DNS / 弱网环境直接显示「运行环境安装失败」。现在首次启动可零网络解压并初始化 `$PREFIX`。
+- **Android 验证脚本补强**：安装后先 `cmd package compile -m speed`，启动前清理 GMS/Settings 系统噪音并处理既有 ANR 弹窗，等待目标 Activity 成为 `topResumedActivity` 后再截图，避免把系统 UI 弹窗误判为目标应用界面。
+
+### 验证
+
+- 四份内置包 SHA-256 全部与源码配置一致；`aarch64/x86_64` 已按官方源复核，`arm/i686` 同步补齐。
+- 终端 APK 在 Android x86_64 TCG 模拟器中进入真实 UI，点击底部「分类」可进入分类页，截图与 UI 树已归档。
+
+### 版本
+
+- Android `versionName` 1.2.3 / `versionCode` 71；Rust crate `1.2.3`。
+
 ## [1.2.2] - 2026-12-10
 
 ### 新增
