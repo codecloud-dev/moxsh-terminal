@@ -35,6 +35,7 @@ fun CategoryHub(
     onOpenPkgs: () -> Unit,
     onOpenMonitor: () -> Unit,
     onOpenWizard: () -> Unit,
+    onOpenMarket: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -99,7 +100,12 @@ fun CategoryHub(
             horizontalArrangement = Arrangement.spacedBy(11.dp),
             userScrollEnabled = false,
         ) {
-            items(cats) { c -> CatCard(c) }
+            items(cats) { c ->
+                CatCard(
+                    name = c,
+                    onClick = if (c == "插件市场") onOpenMarket else { {} },
+                )
+            }
         }
     }
 }
@@ -133,13 +139,14 @@ private fun BCard(title: String, desc: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun CatCard(name: String) {
+private fun CatCard(name: String, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(17.dp))
             .background(GlassTokens.surfaceTint)
             .border(1.dp, GlassTokens.stroke, RoundedCornerShape(17.dp))
+            .clickable(onClick = onClick)
             .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

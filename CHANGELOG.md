@@ -11,6 +11,21 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.2.4] - 2026-12-18
+
+### 修复
+
+- **官方插件市场入口真可点**：分类页「插件市场」此前只有玻璃卡片外观，没有 `clickable` 修饰，也没有宿主导航，UI 树里表现为 `clickable=false`。现在分类页接入 `onOpenMarket`，点击后进入 `plugin-store` 的 `StoreScreen`；返回箭头回到分类 hub。官方市场作为唯一不可替换信任锚，必须能从主界面直接到达。
+- 分类网格其余入口也补齐点击修饰，避免出现「看起来能点、实际无响应」的假交互。
+
+### 验证
+
+- 终端将从最新源码重新构建 APK，并在 Android x86_64 TCG 模拟器中进入分类页、点击「插件市场」、截图并核对 UI 树。
+
+### 版本
+
+- Android `versionName` 1.2.4 / `versionCode` 72；Rust crate `1.2.4`。
+
 ## [1.2.3] - 2026-12-11
 
 ### 修复

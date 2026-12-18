@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moxsh.auth.LoginActivity
 import com.moxsh.plugin.distro.DistroManagerScreen
+import com.moxsh.plugin.store.StoreScreen
 import com.moxsh.shared.BootstrapState
 import com.moxsh.shared.ExecutionEngine
 import com.moxsh.shared.core.LayoutStore
@@ -454,11 +455,13 @@ fun MoxshRoot() {
                     )
                     "pkgs" -> PackageManagerScreen(onBack = { catalogTop = "hub" })
                     "monitor" -> ResourceMonitorScreen(onBack = { catalogTop = "hub" })
+                    "market" -> StoreScreen(onBack = { catalogTop = "hub" })
                     else -> CategoryHub(
                         onOpenDistro = { catalogTop = "distro" },
                         onOpenPkgs = { catalogTop = "pkgs" },
                         onOpenMonitor = { catalogTop = "monitor" },
                         onOpenWizard = { showWizard = true },
+                        onOpenMarket = { catalogTop = "market" },
                     )
                 }
                 MoxshPage.SETTINGS -> SettingsScreen(
