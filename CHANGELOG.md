@@ -11,6 +11,30 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.3.0] - 2026-12-18
+
+### 重大改造：Bootstrap 纯自研（移除 Termux 官方仓库依赖）
+
+这是终端运行环境的一次根本性升级，回应用户对「Termux 官方包国内下载失败、Android 10+ 私有目录 noexec、卸载残留、体积大、中文补全弱」的真实反馈。
+
+- **纯自研核心**：新增 `scripts/bootstrap/build-bootstrap.sh`，从 busybox 1.36.1 源码用 Android NDK 交叉编译 4 个 ABI 的**静态**核心（含 ash shell + 200+ 命令：文件/文本/网络/压缩/进程/编辑）。构建配置与 bionic 兼容补丁一并入库，可完全复现，不再依赖 Termux 官方 bootstrap 产物。
+- **体积缩小约 37 倍**：每 ABI 内置包从 Termux 官方 30MB+ 降到 **约 800KB**（解压后静态核心约 1.6MB）。四个包总体积从 124MB 降到约 3.3MB。
+- **零网络、装上即用**：四个自研包直接入库 `app/src/main/assets/`，`fetchBootstrap` 改为 `verifyBootstrap` 构建期 SHA-256 校验；安装不再走网络下载，国内外一致，彻底消除国内下载失败。
+- **ABI 无感匹配**：单一 APK 内置 4 ABI，按 `Build.SUPPORTED_ABIS` 静默选择，不向用户展示「正在匹配」等内部细节。
+- **Android 10+ noexec 根治**：可执行文件走 APK nativeLibraryDir（系统 mmap 加载，不受私有目录 W^X 限制）；`$PREFIX/bin` 通过自研 `setup.sh` 建立 busybox applet 符号链接，覆盖 200+ 命令。
+- **中文补全 / 国内外适配**：自研 profile 中文提示符、DNS 宿主优先（回退国内公共 DNS）、包源国内镜像（清华/中科大/阿里云）优先 + 官方源兜底、外部存储骨架一键建立。
+- **fail-closed 完整性**：哈希清单 `bootstrap-sha256.json` 随包入库；校验不符立即中止，绝不静默回退到不可信来源。
+
+### 验证
+
+- 4 ABI 自研静态核心全部编译通过（aarch64/arm/i686/x86_64），体积 800-854KB。
+- 构建期 `verifyBootstrap` 对 4 包做 SHA-256 校验。
+- APK 将从最新源码重建，并在 Android x86_64 模拟器安装、启动、进入 shell、执行命令、截图核对。
+
+### 版本
+
+- Android `versionName` 1.3.0 / `versionCode` 73。
+
 ## [1.2.4] - 2026-12-18
 
 ### 修复

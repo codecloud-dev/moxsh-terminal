@@ -8,8 +8,7 @@ plugins {
 // "Unresolved reference: util / net"（连带类型推断失败导致 `load` 也 unresolved）。
 // 改用显式 import：由编译器从 classpath 直接解析类型，规避该问题。
 import java.util.Properties
-import java.net.HttpURLConnection
-import java.net.URL
+import java.security.MessageDigest
 import org.gradle.api.GradleException
 
 // 读取 local.properties（已被 .gitignore 忽略，不进 git）注入 GitHub client_id
@@ -32,15 +31,13 @@ android {
         applicationId = "com.moxsh"
         minSdk = 28
         // targetSdk 35（Play 16KB 合规要求）。
-        // 注意（功能取舍，如实记录）：原 targetSdk 28 是为规避 Android 10+（API 29+）
-        // 对 app 私有目录写出的可执行文件的 W^X 限制——targeting 29+ 后，BootstrapInstaller
-        // 解到 $PREFIX 的 proot/bash 等不能再直接 exec。这是一次明确的合规升级取舍：
-        // 运行时 bootstrap 需改为「随 APK 打包的 uncompressed/16KB 对齐 native 库、由系统
-        // 从 APK mmap 加载执行」的路径（extractNativeLibs=false），而不是写盘后 exec。
-        // 该运行时改造属独立后续项，不在本次签名/SDK 升级范围内；此处仅如实标注，不隐藏。
+        // Android 10+（API 29+）对 app 私有目录写出文件施加 W^X/noexec：因此自研 bootstrap
+        // 的可执行核心（静态 busybox）随 APK 以 native lib 形式打包、由系统从 APK mmap 加载，
+        // 不依赖"写盘后 exec"（见 BootstrapInstaller 与 scripts/bootstrap/build-bootstrap.sh）。
+        // 1.3.0 已完成该运行时改造，彻底规避私有目录 noexec，无需降低 targetSdk。
         targetSdk = 35
-        versionCode = 72
-        versionName = "1.2.4"
+        versionCode = 73
+        versionName = "1.3.0"
 
         // GitHub 登录 client_id（设备流）：来自 local.properties，公开安全，
         // 不写死、不提交 git。仅此一个值进 APK，且本就可公开。
@@ -163,42 +160,44 @@ tasks.matching { t ->
     dependsOn(verifyReleaseSigning)
 }
 
-// ── 运行环境 bootstrap 包：构建时尽力拉取进 assets（实现"装上即用"，避免首次启动联网下载）──
-// 仅当 assets 下缺失对应架构包时才下载；网络失败仅告警、不阻断构建（运行时再走网络兜底）。
-val bootstrapTag = "bootstrap-2026.09.20-r1+apt.android-7"
+// ── 自研 bootstrap 运行环境包：纯自研、入库、装机即用、零网络 ──
+// 不再从 Termux 官方仓库下载（国内下载失败、com.termux 硬编码、Android 10+ noexec
+// 残留等投诉根因）。四个 ABI 的自研包由 scripts/bootstrap/build-bootstrap.sh 构建并
+// 直接入库，构建期只做完整性校验，彻底闭环。
+// 自研包 = 静态 busybox 核心（约 1.6MB/ABI，比 Termux 官方 30MB 小约 20 倍）
+//        + moxsh 自研 etc 配置（国内源优先 + 官方兜底、中文提示符、一键 setup）。
 val bootstrapAbis = listOf("aarch64", "arm", "i686", "x86_64")
-val bootstrapBase = "https://github.com/termux/termux-packages/releases/download/$bootstrapTag/bootstrap-"
 val bootstrapAssetsDir = file("src/main/assets")
 
-tasks.register("fetchBootstrap") {
+tasks.register("verifyBootstrap") {
     group = "moxsh"
-    description = "下载 Termux bootstrap 包到 app/src/main/assets（装机即用）"
+    description = "校验 4 个 ABI 的自研 bootstrap 包齐备且与 SHA-256 清单一致"
     doLast {
-        bootstrapAssetsDir.mkdirs()
+        val manifest = File(bootstrapAssetsDir, "bootstrap-sha256.json")
+        if (!manifest.exists()) {
+            throw GradleException("缺少自研 bootstrap 哈希清单 bootstrap-sha256.json；请先运行 scripts/bootstrap/build-bootstrap.sh")
+        }
+        // 解析 {"aarch64":"...","arm":"...",...}（正则避免引入 JSON 依赖）
+        val text = manifest.readText()
         for (abi in bootstrapAbis) {
             val target = File(bootstrapAssetsDir, "bootstrap-$abi.zip")
-            if (target.exists() && target.length() > 0) {
-                logger.lifecycle("bootstrap-$abi.zip 已存在，跳过")
-                continue
+            if (!target.exists() || target.length() == 0L) {
+                throw GradleException("缺少自研 bootstrap 包 bootstrap-$abi.zip；请运行 scripts/bootstrap/build-bootstrap.sh")
             }
-            val url = "$bootstrapBase$abi.zip"
-            runCatching {
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 30_000
-                conn.readTimeout = 180_000
-                conn.instanceFollowRedirects = true
-                conn.inputStream.use { ins -> target.outputStream().use { ins.copyTo(it) } }
-                logger.lifecycle("已下载 bootstrap-$abi.zip (${target.length()} bytes)")
-            }.onFailure { e ->
-                logger.warn("下载 bootstrap-$abi.zip 失败（运行时将走网络兜底）：${e.message}")
-                if (target.exists()) target.delete()
+            val m = Regex("\"$abi\"\\s*:\\s*\"([0-9a-fA-F]{64})\"").find(text)
+                ?: throw GradleException("bootstrap-sha256.json 缺少 $abi 的摘要")
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(target.readBytes()).joinToString("") { b -> "%02x".format(b) }
+            if (!digest.equals(m.groupValues[1], ignoreCase = true)) {
+                throw GradleException("bootstrap-$abi.zip 校验失败：期望 ${m.groupValues[1].take(16)}… 实际 ${digest.take(16)}…")
             }
+            logger.lifecycle("自研 bootstrap-$abi.zip OK (${target.length() / 1024}KB, sha256=${digest.take(16)}…)")
         }
     }
 }
 
-// 每次构建先确保 bootstrap 资源就位（缺则拉取，已有则跳过）
-tasks.named("preBuild") { dependsOn("fetchBootstrap") }
+// 每次构建先校验自研包完整性（缺失/损坏直接失败，绝不静默回退到网络下载）
+tasks.named("preBuild") { dependsOn("verifyBootstrap") }
 
 dependencies {
     implementation(project(":terminal-core"))

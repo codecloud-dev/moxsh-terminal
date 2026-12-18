@@ -18,8 +18,13 @@ release.jks
 *.jks
 *.keystore
 
-# ── 构建时拉取的 bootstrap 运行环境包（40MB/架构，由 Gradle fetchBootstrap 生成，不入库）──
-**/assets/bootstrap-*.zip
+# ── bootstrap 运行环境包 ──
+# 自研 bootstrap 包（每 ABI 约 1.7MB，纯自研 busybox 核心 + moxsh 配置，由
+# scripts/bootstrap/build-bootstrap.sh 构建）**入库**，实现构建/分发闭环、装上即用、
+# 零网络依赖、国内外一致。这是替代 Termux 官方 30MB 包的关键决策。
+# 仅排除临时构建中间产物，不排除正式包。
+**/assets/bootstrap-*.zip.tmp
+**/assets/bootstrap.assets.zip
 
 # ── Rust (keep Cargo.lock for reproducible CI builds) ──────────
 **/target/
