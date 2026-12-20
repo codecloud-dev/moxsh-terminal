@@ -36,8 +36,10 @@ android {
         // 不依赖"写盘后 exec"（见 BootstrapInstaller 与 scripts/bootstrap/build-bootstrap.sh）。
         // 1.3.0 已完成该运行时改造，彻底规避私有目录 noexec，无需降低 targetSdk。
         targetSdk = 35
-        versionCode = 73
-        versionName = "1.3.0"
+        // 版本追加第四段 4 位小数（大改仓记 .0100，按改动规模分级，历史版本不回退）。
+        // Android versionName 为自由字符串，允许四段；versionCode 是单调整数，仅 +1。
+        versionCode = 74
+        versionName = "1.3.0.0100"
 
         // GitHub 登录 client_id（设备流）：来自 local.properties，公开安全，
         // 不写死、不提交 git。仅此一个值进 APK，且本就可公开。

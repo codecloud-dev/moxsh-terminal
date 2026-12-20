@@ -11,6 +11,29 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.3.0.0100] - 2026-12-20
+
+### 本次升级：AI 原生终端能力 + 端侧计算矩阵（大改仓，第四段 +0100）
+
+按「现有版本后追加第四段 4 位小数、按改动规模分级」规则，大改仓在 `1.3.0` 后追加 `.0100`，
+历史版本不回退；新增 tag `v1.3.0.0100`。Android `versionName` 为自由字符串，允许四段。
+
+### 新增文档
+
+- **`docs/ai-native-terminal.md`**：写清终端接入本地 mox-llm-studio 引擎的完整方案——
+  自然语言生成命令 / 命令解释 / 错误自修复 / 移动 AI SSH 四大能力的具体架构、端到端数据流、
+  隐私离线保证与 zero-silent-fallback 原则；逐项标注已落地（Local 锚点、OpenAI 兼容传输、
+  工具调用+确认门、离线知识 RAG、OSC 133 退出码、SSH 指纹校验）与规划中（引擎就绪探测、
+  自修复闭环、AI SSH 编排、WES 联动），不虚报。
+- **`docs/edge-compute.md`**：Android 端侧能力矩阵——ARM64/Bionic、NEON SIMD、SHA-256/Ed25519
+  校验、CPU+GPU 协同（Vulkan compute）、INT8/INT4、Wake-Execute-Sleep 休眠释放、温控/电池治理、
+  国内源一键配置、16KB 页兼容；12 项中 7 项已落地、5 项规划中，诚实标注。
+
+### 版本
+
+- Android `versionName` 1.3.0 → **1.3.0.0100**，`versionCode` 73 → 74。
+  Rust crate 版本保持 1.2.4（Four-segment 带前导零不符合 Cargo semver，独立 crate 不随 APK 版本漂移）。
+
 ## [1.3.0] - 2026-12-18
 
 ### 重大改造：Bootstrap 纯自研（移除 Termux 官方仓库依赖）

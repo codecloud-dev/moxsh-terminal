@@ -198,6 +198,8 @@ moxsh 的插件、AI 技能、主题、发行版镜像统一使用 **`.mox`** �
 - [插件开发指南](docs/plugins.md) —— 编写、打包、签名、上架
 - [命令体系](docs/commands.md) —— 支持的命令清单
 - [产品路线图](docs/roadmap.md) —— 对外分享的方向，规划类均「待定」
+- [AI 原生终端](docs/ai-native-terminal.md) —— 接入本地 mox-llm-studio：自然语言生成命令 / 命令解释 / 错误自修复 / 移动 AI SSH，含隐私离线与 zero-silent-fallback 原则
+- [端侧计算能力矩阵](docs/edge-compute.md) —— ARM64/Bionic、NEON、Vulkan/CPU+GPU 协同、WES 休眠释放、温控/电池治理、国内源一键配置（已落地/规划中诚实标注）
 
 ### 内核质量门与真实基准
 
