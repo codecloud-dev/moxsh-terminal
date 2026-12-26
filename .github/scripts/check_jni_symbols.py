@@ -84,6 +84,8 @@ def main() -> int:
     ap.add_argument("root", nargs="?", default="moxsh", help="Android 工程根目录")
     ap.add_argument("--apk", help="同时校验最终 APK 内嵌的 libmoxshcore.so")
     ap.add_argument("--jni-libs", help="jniLibs 目录（默认 <root>/terminal-core/src/main/jniLibs）")
+    ap.add_argument("--no-jni-libs", action="store_true",
+                    help="编译前使用：jniLibs/**/*.so 被 .gitignore 忽略，CI 检出时不存在；改校验 build.rs 的 JNI 导出配置")
     args = ap.parse_args()
 
     root = Path(args.root)
@@ -100,8 +102,23 @@ def main() -> int:
         return 1
 
     errors: list[str] = []
-    for abi in REQUIRED_ABIS:
-        check_so(jni_libs / abi / SO_NAME, expected, nm_bin, f"jniLibs/{abi}", errors)
+    if args.no_jni_libs:
+        # CI 编译前：仓库不提交 .so（由 cargo-ndk 构建生成），
+        # 因此守卫构建链是否强制导出 JNI 符号，防止构建阶段重新丢符号。
+        build_rs = root / "terminal-core" / "build.rs"
+        try:
+            src = build_rs.read_text(encoding="utf-8")
+        except OSError:
+            errors.append(f"[build.rs] 缺少 {build_rs}")
+            src = ""
+        for needle in ("--export-dynamic-symbol", "jni.version", "Java_com_moxsh_"):
+            if needle not in src:
+                errors.append(f"[build.rs] 缺少 JNI 导出配置 {needle!r}，可能导致 Java_* 符号丢失")
+        if not errors:
+            print(f"  OK build.rs: JNI 导出配置齐全（version script + --export-dynamic-symbol）")
+    else:
+        for abi in REQUIRED_ABIS:
+            check_so(jni_libs / abi / SO_NAME, expected, nm_bin, f"jniLibs/{abi}", errors)
 
     if args.apk:
         apk = Path(args.apk)
