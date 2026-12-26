@@ -44,6 +44,11 @@ jobs:
       - name: AndroidManifest 权限声明自检
         run: python3 .github/scripts/check_manifest_permissions.py moxsh
 
+      # Issue #121/#122：旧版 libmoxshcore.so 缺 Java_* JNI 符号导致点 + 必崩。
+      # 编译前先校验仓库内 jniLibs，防止缺符号的 SO 进入构建。
+      - name: JNI 符号守卫（源码 vs jniLibs）
+        run: python3 .github/scripts/check_jni_symbols.py moxsh
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -216,6 +221,20 @@ jobs:
               --title "CI 构建失败 $SHA7 · run ${{ github.run_id }}" \
               --body-file /tmp/diag.md 2>&1 | head -3 || echo "issue 创建失败（不影响主流程）"
           fi
+
+      # 构建后再次校验最终 APK 内嵌的 SO：覆盖 abiFilters / splits / strip 漏符号。
+      - name: JNI 符号守卫（最终 APK）
+        working-directory: moxsh
+        run: |
+          mapfile -t apks < <(find app/build/outputs/apk -type f -name '*.apk' | sort)
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "::error::未找到构建产出的 APK，拒绝发布"
+            exit 1
+          fi
+          for apk in "${apks[@]}"; do
+            echo "校验 $apk"
+            python3 ../.github/scripts/check_jni_symbols.py . --apk "$apk"
+          done
 
       - name: Upload APK
         if: always()
