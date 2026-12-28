@@ -1,3 +1,5 @@
+![状态：可跑](https://img.shields.io/badge/%E7%8A%B6%E6%80%81-%E5%8F%AF%E8%B7%91-3DDC84?style=flat-square)
+
 > **🌐 主仓库在 GitHub** — [`codecloud-dev/moxsh-terminal`](https://mox-site.pages.dev/go?r=moxsh-terminal) 是唯一主源：Issue、Pull Request、功能讨论请统一提交到 GitHub。[Gitee 镜像](https://gitee.com/codecloud-dev/moxsh-terminal) 仅供国内高速只读访问，每小时从 GitHub 自动同步。
 >
 > **下载说明**：Gitee 单附件上限 100MB。超过该大小的 APK 在 [Gitee Release](https://gitee.com/codecloud-dev/moxsh-terminal/releases) 以 16MB 分片提供（`app-release.apk.part00`、`part01`…），并附 `app-release.apk.sha256` 与 `app-release.apk.merge.sh`：把分片与这两个文件放同一目录，执行 `sh app-release.apk.merge.sh` 即还原并校验完整 APK。也可直接从 [GitHub Release](https://github.com/codecloud-dev/moxsh-terminal/releases) 下载整包。

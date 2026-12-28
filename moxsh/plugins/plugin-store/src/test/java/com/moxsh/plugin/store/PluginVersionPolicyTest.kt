@@ -147,6 +147,14 @@ fun main() {
     check(PluginVersionPolicy.stricterMin("1.0.1", "1.2.0") == "1.2.0", "stricterMin 取更高地板")
     check(PluginVersionPolicy.stricterMin("1.2.0", "1.0.1") == "1.2.0", "stricterMin 取更高地板(反序)")
 
+    println("\n=== 商店云源基址（公开默认域名 + 环境变量覆盖） ===")
+    check(StoreConfig.DEFAULT_BASE_URL == "https://store.moxsh.app/v1", "默认基址为公开域名")
+    check(StoreConfig.normalizeBaseUrl(null) == "https://store.moxsh.app/v1", "空覆盖回退默认基址")
+    check(StoreConfig.normalizeBaseUrl("https://store.moxsh.app/v1/") == "https://store.moxsh.app/v1",
+        "尾斜杠归一化")
+    check(StoreConfig.normalizeBaseUrl("https://example.invalid/v2") == "https://example.invalid/v2",
+        "本地覆盖基址生效")
+
     println("\n结果：$pass 通过 / $fail 失败")
     exitProcess(if (fail == 0) 0 else 1)
 }

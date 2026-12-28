@@ -32,7 +32,7 @@
 - 不利用本软件入侵他人系统、抓取未授权数据、传播恶意软件、挖矿滥用、发起拒绝服务、规避网络管制或实施诈骗；
 - 不把本软件作为绕过其它服务授权、计费、访问控制或安全机制的工具；
 - 自己填写的 GitHub token、AI apiKey、邮箱密码由自己保管，不把凭据贴到公开 Issue、日志或截图里；
-- 安装第三方 `.mox` 包、AI 技能、发行版脚本前自行判断来源可信度；`MoxPackage.verify()` 的 HMAC-SHA256 验签只保证包未被篡改且来自持有密钥的构建方，**不担保包内代码安全或无害**。
+- 安装第三方 `.mox` 包、AI 技能、发行版脚本前自行判断来源可信度；`MoxPackage.verifyWithPublicKey()` 的 Ed25519 验签只保证包未被篡改且来自持有对应私钥的构建方，**不担保包内代码安全或无害**。
 
 我们保留在明显滥用时拒绝提供联网入口（登录、商店、引擎下载）的权利，但**无义务监控**你的使用，也不对第三方行为背书。
 
@@ -126,7 +126,7 @@ You agree to use the software only for lawful purposes and to ensure that you:
 - Do not use it to intrude into others' systems, scrape unauthorised data, spread malware, abuse mining, launch denial-of-service, evade network controls, or commit fraud;
 - Do not use it as a tool to bypass another service's authorisation, billing, access control, or security mechanism;
 - Keep your own GitHub token, AI apiKey, and email password to yourself, and do not paste credentials into public Issues, logs, or screenshots;
-- Judge the trustworthiness of third-party `.mox` packages, AI skills, and distro scripts yourself before installing; `MoxPackage.verify()`'s HMAC-SHA256 check only proves a package was not tampered with and came from a builder holding the key — **it does not warrant that the code inside is safe or harmless**.
+- Judge the trustworthiness of third-party `.mox` packages, AI skills, and distro scripts yourself before installing; `MoxPackage.verifyWithPublicKey()`'s Ed25519 check only proves a package was not tampered with and came from a builder holding the corresponding private key — **it does not warrant that the code inside is safe or harmless**.
 
 We reserve the right to deny online entry points (login, store, engine download) in cases of obvious abuse, but have **no duty to monitor** your use and do not endorse third-party conduct.
 

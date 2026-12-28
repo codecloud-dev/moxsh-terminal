@@ -125,18 +125,20 @@ class LocalStoreApi(
  *  - GET `<base>/catalog.json`（数组，元素即 .mox manifest + sizeBytes）
  *  - GET `<base>/pkg/<id>.mox`
  *
- * **服务器后建**（roadmap M6 后）：URL 可配（[baseUrl] 参数 / 远程配置下发），
+ * 基址由 [baseUrl] 参数或构建期 `MOX_STORE_BASE_URL` 覆盖，缺省为公开域名；
  * 目录拉取失败由 [StoreRepository.loadCatalog] 静默回退到内置目录。
  * 下载用 HttpURLConnection（零依赖），超时 10s，落 cacheDir 临时文件。
  */
 class CloudStoreApi(
-    private val baseUrl: String = DEFAULT_BASE_URL,
+    private val baseUrl: String = StoreConfig.normalizeBaseUrl(
+        com.moxsh.plugin.store.BuildConfig.MOX_STORE_BASE_URL,
+    ),
     private val cacheDir: File,
 ) : StoreApi {
 
     companion object {
-        /** 云源地址：可配项（设置页/远程配置），上线前由服务器提供。 */
-        const val DEFAULT_BASE_URL = "https://store.moxsh.local/v1"
+        /** 云源默认地址（公开域名；本地开发可用 MOX_STORE_BASE_URL 覆盖）。 */
+        const val DEFAULT_BASE_URL = StoreConfig.DEFAULT_BASE_URL
         private const val TIMEOUT_MS = 10_000
     }
 
@@ -266,8 +268,10 @@ object BuiltinCatalog {
  */
 object StoreRepository {
 
-    /** 默认云源（URL 可配，服务器后建；失败回退内置目录）。 */
-    var cloudBaseUrl: String = CloudStoreApi.DEFAULT_BASE_URL
+    /** 默认云源（构建期 MOX_STORE_BASE_URL 可覆盖；失败回退内置目录）。 */
+    var cloudBaseUrl: String = StoreConfig.normalizeBaseUrl(
+        com.moxsh.plugin.store.BuildConfig.MOX_STORE_BASE_URL,
+    )
 
     suspend fun loadCatalog(cacheDir: File): List<StoreEntry> {
         val builtin = BuiltinCatalog.entries()

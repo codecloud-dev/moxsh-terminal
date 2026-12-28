@@ -14,8 +14,7 @@ import org.json.JSONObject
  *
  * native 对应关系（terminal-core/src/lib.rs，Rust）：
  *  - [nativeOpen]     -> `moxsh_mox_open`（打开包并扫描条目，返回句柄）
- *  - [nativeVerify]   -> `moxsh_mox_verify`（兼容旧 HMAC 验签）
- *  - [nativeVerifyEd25519] -> `moxsh_mox_verify_ed25519`（推荐的公钥验签）
+ *  - [nativeVerifyEd25519] -> `moxsh_mox_verify_ed25519`（唯一的公钥验签入口）
  *  - [nativeExtract]  -> `moxsh_mox_extract`（解包 manifest/signature/payload 到目录）
  *  - [nativeList]     -> `moxsh_mox_list`（条目行数组 `name|size`）
  *  - [nativeManifest] -> `moxsh_mox_manifest`（manifest.json 原文，Kotlin 用平台 org.json 解析）
@@ -23,7 +22,7 @@ import org.json.JSONObject
  *
  * .mox 包格式（规范权威定义在 moxpkg.rs 模块头注释）：tar 容器 +
  * manifest.json（id/name/version/type: plugin|skill|theme|rootfs/permissions/
- * price/purchased）+ signature（HMAC-SHA256 hex）+ payload/。
+ * price/purchased）+ signature（Ed25519 签名 128 位 hex）+ payload/。
  *
  * 注意：native 未就绪时各公开 API 返回 false/null（runCatching 兜底），
  * 界面层展示"内核未就绪"文案即可，无需特殊分支。
@@ -44,9 +43,6 @@ object MoxPackage {
 
     /** 释放句柄（与 [nativeOpen] 配对；不释放会泄漏 native 内存）。 */
     private external fun nativeClose(handle: Long)
-
-    /** 验签：0=通过，-5=签名不符，其他负数=错误码（见 moxpkg.rs 错误码表）。 */
-    private external fun nativeVerify(handle: Long, secret: String): Int
 
     /** Ed25519 公钥验签：0=通过，-5=签名不符，其他负数=错误码。 */
     private external fun nativeVerifyEd25519(handle: Long, publicKeyHex: String): Int
@@ -100,24 +96,8 @@ object MoxPackage {
     }.getOrNull()
 
     /**
-     * 验签（HMAC-SHA256(secret, manifest 原始字节)）。
-     *
-     * @param secret 签名密钥：官方源由 Kotlin 层注入（发布版从 Android
-     *               Keystore 派生，硬编码占位见 plugin-store/StoreSecrets）。
-     * @return true=验签通过；false=签名不符 / native 未就绪 / 非 .mox。
-     */
-    fun verify(path: String, secret: String): Boolean = runCatching {
-        val handle = nativeOpen(path)
-        if (handle == 0L) return false
-        try {
-            nativeVerify(handle, secret) == 0
-        } finally {
-            nativeClose(handle)
-        }
-    }.getOrDefault(false)
-
-    /**
-     * 非对称验签（推荐）：公钥 64 位 hex 由构建期注入，APK 内不含任何可伪造签名的密钥。
+     * Ed25519 公钥验签（.mox 包唯一验签路径）：公钥 64 位 hex 由构建期注入，
+     * APK 内不含任何可伪造签名的密钥。
      * @return true=签名有效；false=签名不符 / 公钥格式错误 / native 未就绪。
      */
     fun verifyWithPublicKey(path: String, publicKeyHex: String): Boolean = runCatching {

@@ -12,6 +12,7 @@ on:
     paths:
       - "moxsh/terminal-core/**"
       - "moxsh/rust-toolchain.toml"
+      - "rust-toolchain.toml"
       - ".github/workflows/rust-check.yml"
   pull_request:
     paths:

@@ -17,7 +17,7 @@
 | GitHub 登录（设备流 / Device Flow） | ✅ 已实现 | `github.com/login/device/code`、`github.com/login/oauth/access_token`、`api.github.com/user`、`api.github.com/user/emails` |
 | 邮箱验证码绑定（高级路径） | ⚠️ **仅当配置了 `EMAIL_API_BASE` 才会发请求**；未配置时入口不可用、零网络请求 | 自建账号服务的 `/auth/email/send-code`、`/auth/email/verify` |
 | AI 助手 | ✅ 已实现，**发往你自己在设置里选的服务商** | DeepSeek / 智谱 / 通义千问 / Kimi / OpenAI 兼容自定义 / 本地 `127.0.0.1` |
-| 插件商店目录与包 | ⚠️ 云源地址为占位（`https://store.moxsh.local/v1`），**当前未部署**；拉取失败静默回退内置目录 | 可配 base 的 `catalog.json` 与 `pkg/<id>.mox`；主仓 `codecloud-dev/moxsh-plugins`（GitHub / Gitee 镜像） |
+| 插件商店目录与包 | 云源默认地址为 `https://store.moxsh.app/v1`（可通过 `MOX_STORE_BASE_URL` 覆盖）；拉取失败静默回退内置目录 | 可配 base 的 `catalog.json` 与 `pkg/<id>.mox`；主仓 `codecloud-dev/moxsh-plugins`（GitHub / Gitee 镜像） |
 | PRoot 引擎二进制下载 | ✅ 已实现 | Gitee `codecloud-dev/moxsh-proot` 的 Releases |
 | 命令云同步 | ❌ **当前版本未启用**：`AuthConfig.ENABLE_CLOUD_SYNC = false`，`SyncClient.syncNow()` 直接返回「云同步尚未启用」，**不发起任何网络请求** | 无 |
 | 兑换码校验 / Gitee 登录 | ❌ **当前版本 App 内未实现**（这些在 `moxsh-proot` 引擎与账号服务 / 官网里） | 无 |
@@ -65,7 +65,7 @@
 
 - `CloudStoreApi.catalog()`：`GET <base>/catalog.json`，解析 `entries[]`，每条字段为 `id`、`name`、`version`、`author`、`description`、`type`、`minAppVersion`、`permissions`、`price`、`purchased`、`sizeBytes`、`minVersion`、`revokedVersions`。后两项是**插件版本安全策略的可信目录声明**（最低允许版本、已撤销的漏洞版本列表），App 安装时读取并据以拦截回滚（见 `TERMS.md` 第六节）。**这些是插件元数据，不是你的个人数据**。
 - `CloudStoreApi.download()`：`GET <base>/pkg/<id>.mox`，流式写入 `cacheDir/store-<id>.mox`。
-- 云源地址 `DEFAULT_BASE_URL = "https://store.moxsh.local/v1"` 是**占位域名，当前未部署**；`StoreRepository.loadCatalog()` 对任一源失败静默 `runCatching` 跳过后回退 `BuiltinCatalog`（4 条内置示例）。
+- 云源默认地址 `DEFAULT_BASE_URL = "https://store.moxsh.app/v1"`，本地开发可通过构建期 `MOX_STORE_BASE_URL` 覆盖；`StoreRepository.loadCatalog()` 对任一源失败静默 `runCatching` 跳过后回退 `BuiltinCatalog`（内置示例）。
 - `LocalStoreApi`：扫描 `/sdcard/Download/moxsh-store/` 下的 `.mox` 包（离线安装）。
 - 安装落位：`dataDir/store/installed/<id>/`（应用私有区，免存储权限）；启停标记存 SharedPreferences `moxsh_store`；安装前用 `MoxPackage.verifyWithPublicKey()` 做 **Ed25519 验签**，验签公钥由构建期 `MOX_STORE_PUBLIC_KEY` 注入（开发期回退开发公钥）；签名私钥不进入应用包。
 - **当前版本未实现**：账号、购买流程、付费校验、下载行为上报、安装统计遥测（`price` / `purchased` 字段注明「D17 预留，无支付流程」）。
@@ -176,7 +176,7 @@
 | GitHub login (Device Flow) | ✅ Implemented | `github.com/login/device/code`, `github.com/login/oauth/access_token`, `api.github.com/user`, `api.github.com/user/emails` |
 | Email-code binding (advanced path) | ⚠️ **Only sends requests if `EMAIL_API_BASE` is configured**; otherwise the entry is unavailable and no request is made | Self-hosted account service `/auth/email/send-code`, `/auth/email/verify` |
 | AI assistant | ✅ Implemented, **sent to the provider you choose in settings** | DeepSeek / Zhipu / Qwen / Kimi / OpenAI-compatible custom / local `127.0.0.1` |
-| Plugin store catalogue and packages | ⚠️ Cloud base is a placeholder (`https://store.moxsh.local/v1`), **not deployed**; fetch failure silently falls back to the built-in catalogue | Configurable `catalog.json` and `pkg/<id>.mox`; canonical repo `codecloud-dev/moxsh-plugins` (GitHub / Gitee mirror) |
+| Plugin store catalogue and packages | Cloud base defaults to `https://store.moxsh.app/v1` (overridable via `MOX_STORE_BASE_URL`); fetch failure silently falls back to the built-in catalogue | Configurable `catalog.json` and `pkg/<id>.mox`; canonical repo `codecloud-dev/moxsh-plugins` (GitHub / Gitee mirror) |
 | PRoot engine binary download | ✅ Implemented | Gitee `codecloud-dev/moxsh-proot` Releases |
 | Command cloud sync | ❌ **Not enabled in the current version**: `AuthConfig.ENABLE_CLOUD_SYNC = false`; `SyncClient.syncNow()` returns "cloud sync not enabled" immediately and **makes no network request** | None |
 | Redeem-code verification / Gitee login | ❌ **Not implemented in the app in the current version** (these live in the moxsh-proot engine and the account service / website) | None |
@@ -222,7 +222,7 @@ Three paths; **the main path is fully offline**:
 
 - `CloudStoreApi.catalog()`: `GET <base>/catalog.json`, parsing `entries[]` with `id`, `name`, `version`, `author`, `description`, `type`, `minAppVersion`, `permissions`, `price`, `purchased`, `sizeBytes`, `minVersion`, `revokedVersions`. The last two are **trusted-catalogue declarations for the plugin version security policy** (minimum allowed version, list of revoked vulnerable versions), read by the App at install time to block rollbacks (see §6 of `TERMS.md`). **These are plugin metadata, not your personal data.**
 - `CloudStoreApi.download()`: `GET <base>/pkg/<id>.mox`, streamed into `cacheDir/store-<id>.mox`.
-- `DEFAULT_BASE_URL = "https://store.moxsh.local/v1"` is a **placeholder domain, not deployed**; `StoreRepository.loadCatalog()` silently `runCatching`-skips any failing source and falls back to `BuiltinCatalog` (4 built-in examples).
+- `DEFAULT_BASE_URL = "https://store.moxsh.app/v1"` is the default public domain, overridable at build time with `MOX_STORE_BASE_URL`; `StoreRepository.loadCatalog()` silently `runCatching`-skips any failing source and falls back to `BuiltinCatalog` (built-in examples).
 - `LocalStoreApi` scans `/sdcard/Download/moxsh-store/` for `.mox` packages (offline install).
 - Installation lands in `dataDir/store/installed/<id>/` (app-private, no storage permission); enable/disable flags live in SharedPreferences `moxsh_store`; before install, `MoxPackage.verifyWithPublicKey()` performs **Ed25519 signature verification** with a public key injected at build time (`MOX_STORE_PUBLIC_KEY`; a dev key otherwise). The signing private key is never bundled.
 - **Not implemented**: accounts, purchase flow, payment verification, download reporting, install telemetry (the `price` / `purchased` fields are explicitly "D17 reserved, no payment flow").

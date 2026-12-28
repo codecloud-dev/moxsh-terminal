@@ -5,7 +5,7 @@
 //! ```text
 //! .mox 包 = tar 容器（未压缩 tar；也兼容 tar.gz，open 时按 magic 自动识别）
 //!   manifest.json          # 元数据（UTF-8 JSON，见下）
-//!   signature              # HMAC-SHA256(secret, manifest.json 原始字节) 的 hex 小写
+//!   signature              # Ed25519(manifest.json 原始字节) 的 128 位小写 hex
 //!   payload/...            # type 对应的实际内容（插件 so/资源、主题文件、skill.json、rootfs 树）
 //! ```
 //!
@@ -49,14 +49,12 @@
 //!
 //! ```text
 //! 0 成功 | -1 参数非法 | -2 包文件不存在 | -3 manifest 缺失/坏 | -4 NotAMox
-//! -5 验签失败 | -8 解压失败 | -9 IO 错误
+//! -5 验签失败 | -8 解压失败 / 条目超上限 | -9 IO 错误
 //! ```
 
 use std::fs;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-
-use crate::crypto::hmac_sha256;
 
 // ============ 错误类型 ============
 
@@ -71,8 +69,10 @@ pub enum MoxError {
     BadManifest,
     /// 包内没有 manifest.json（不是合法 .mox）。
     NotAMox,
-    /// HMAC 验签失败（包被篡改或 secret 不对）。
+    /// Ed25519 验签失败（包被篡改或公钥不匹配）。
     BadSignature,
+    /// 包内条目声明大小 / 累计大小 / 条目数超过安全上限。
+    EntryTooLarge(String),
     /// 解压失败（含 tar 条目路径逃逸等防御性拒绝）。
     ExtractFailed(String),
     /// 其他 IO 错误。
@@ -94,6 +94,7 @@ impl MoxError {
             MoxError::BadManifest => -3,
             MoxError::NotAMox => -4,
             MoxError::BadSignature => -5,
+            MoxError::EntryTooLarge(_) => -8,
             MoxError::ExtractFailed(_) => -8,
             MoxError::Io(_) => -9,
         }
@@ -308,6 +309,29 @@ const ENTRY_MANIFEST: &str = "manifest.json";
 const ENTRY_SIGNATURE: &str = "signature";
 const ENTRY_SKILL: &str = "payload/skill.json";
 
+/// 单条目声明大小硬上限（64 MiB）：任何按 header size 分配内存前必须先校验，
+/// 防止攻击者仅凭 tar 头声明超大 size 触发 OOM。
+const MAX_ENTRY_SIZE: u64 = 64 * 1024 * 1024;
+/// signature 条目硬上限（64 KiB）：Ed25519 签名为 128 位 hex，远小于此值。
+const MAX_SIGNATURE_SIZE: u64 = 64 * 1024;
+/// 归档累计声明大小硬上限（256 MiB）：防多条目放大（压缩包的解压炸弹）。
+const MAX_TOTAL_SIZE: u64 = 256 * 1024 * 1024;
+/// 归档条目数硬上限：防海量小条目耗尽元数据内存。
+const MAX_ENTRIES: usize = 4096;
+
+/// 校验条目声明大小是否超过该条目的允许上限。
+fn check_entry_size(name: &str, size: u64) -> Result<(), MoxError> {
+    let limit = if name == ENTRY_SIGNATURE {
+        MAX_SIGNATURE_SIZE
+    } else {
+        MAX_ENTRY_SIZE
+    };
+    if size > limit {
+        return Err(MoxError::EntryTooLarge(name.to_string()));
+    }
+    Ok(())
+}
+
 impl MoxPackage {
     /// 打开一个 .mox 包并扫描条目（未压缩 tar，或按 gzip magic 自动识别的 tar.gz）。
     pub fn open(path: &Path) -> Result<MoxPackage, MoxError> {
@@ -335,6 +359,7 @@ impl MoxPackage {
             }
         };
         let mut pkg_err: Option<MoxError> = None;
+        let mut total_size: u64 = 0;
         {
             let f = fs::File::open(&pkg.path)?;
             let reader: Box<dyn Read> = if is_gz {
@@ -353,10 +378,6 @@ impl MoxPackage {
                                 break;
                             }
                         };
-                        // 目录条目不进清单。
-                        if e.header().entry_type().is_dir() {
-                            continue;
-                        }
                         let name = match e.path() {
                             Ok(p) => p.to_string_lossy().into_owned(),
                             Err(err) => {
@@ -365,6 +386,26 @@ impl MoxPackage {
                             }
                         };
                         let size = e.header().size().unwrap_or(0);
+                        // 先做硬上限校验，再进入任何按 size 的分配或读取。
+                        if let Err(err) = check_entry_size(&name, size) {
+                            pkg_err = Some(err);
+                            break;
+                        }
+                        match total_size.checked_add(size) {
+                            Some(sum) if sum <= MAX_TOTAL_SIZE => total_size = sum,
+                            _ => {
+                                pkg_err = Some(MoxError::EntryTooLarge("<total>".to_string()));
+                                break;
+                            }
+                        }
+                        // 目录条目不进清单。
+                        if e.header().entry_type().is_dir() {
+                            continue;
+                        }
+                        if pkg.entries.len() >= MAX_ENTRIES {
+                            pkg_err = Some(MoxError::EntryTooLarge("<entries>".to_string()));
+                            break;
+                        }
                         pkg.entries.push(MoxEntry {
                             name: name.clone(),
                             size,
@@ -404,6 +445,16 @@ impl MoxPackage {
         Ok(pkg)
     }
 
+    /// 打开并强制 Ed25519 验签：验签不通过直接返回 [`MoxError::BadSignature`]，
+    /// 调用方无需（也不会）遗漏验签步骤。所有条目大小上限在扫描时已先行校验。
+    pub fn open_verified(path: &Path, public_key: &[u8; 32]) -> Result<MoxPackage, MoxError> {
+        let pkg = Self::open(path)?;
+        if !pkg.verify_ed25519(public_key)? {
+            return Err(MoxError::BadSignature);
+        }
+        Ok(pkg)
+    }
+
     /// 解析缓存的 manifest.json。
     pub fn manifest(&self) -> Result<MoxManifest, MoxError> {
         MoxManifest::parse(self.manifest.as_deref().unwrap_or(&[]))
@@ -427,26 +478,8 @@ impl MoxPackage {
         &self.entries
     }
 
-    /// HMAC-SHA256 验签：重新计算 hmac(secret, manifest 原始字节) 并与
-    /// 包内 signature 条目（hex）恒时比较。通过返回 Ok(true)，不通过 Ok(false)。
-    pub fn verify(&self, secret: &[u8]) -> Result<bool, MoxError> {
-        let (Some(manifest), Some(sig)) = (&self.manifest, &self.signature) else {
-            // 有 manifest 没 signature：视为未签名包，验签直接不通过。
-            return if self.manifest.is_some() {
-                Ok(false)
-            } else {
-                Err(MoxError::NotAMox)
-            };
-        };
-        let expect = hmac_sha256(secret, manifest);
-        let expect_hex: String = expect.iter().map(|b| format!("{:02x}", b)).collect();
-        // 恒时比较：防时序侧信道逐字节猜签名。
-        Ok(consttime_eq_hex(&expect_hex, sig))
-    }
-
     /// Ed25519 公钥验签：包内 `signature` 条目是 128 位小写 hex（64 字节签名），
-    /// 公钥由构建期注入（公开值，不含私钥）。相比 HMAC，APK 内不含任何可伪造
-    /// 签名的共享密钥。
+    /// 公钥由构建期注入（公开值，不含私钥）。这是 .mox 包唯一的签名验证路径。
     /// 通过 Ok(true)，签名不符 / 格式非法 Ok(false)，非 .mox 包返回错误。
     pub fn verify_ed25519(&self, public_key: &[u8; 32]) -> Result<bool, MoxError> {
         let (Some(manifest), Some(sig)) = (&self.manifest, &self.signature) else {
@@ -484,8 +517,20 @@ impl MoxPackage {
             Box::new(f)
         };
         let mut ar = tar::Archive::new(reader);
+        let mut total_size: u64 = 0;
         for entry in ar.entries()? {
             let mut e = entry.map_err(MoxError::Io)?;
+            let name = e
+                .path()
+                .map_err(MoxError::Io)?
+                .to_string_lossy()
+                .into_owned();
+            let size = e.header().size().unwrap_or(0);
+            check_entry_size(&name, size)?;
+            total_size = total_size
+                .checked_add(size)
+                .filter(|&sum| sum <= MAX_TOTAL_SIZE)
+                .ok_or_else(|| MoxError::EntryTooLarge("<total>".to_string()))?;
             if e.header().entry_type().is_dir() {
                 continue; // unpack 按文件路径自动建目录。
             }
@@ -499,11 +544,6 @@ impl MoxPackage {
                     continue;
                 }
             }
-            let name = e
-                .path()
-                .map_err(MoxError::Io)?
-                .to_string_lossy()
-                .into_owned();
             let allowed =
                 name == ENTRY_MANIFEST || name == ENTRY_SIGNATURE || name.starts_with("payload/");
             if !allowed {
@@ -531,27 +571,14 @@ fn decode_hex_128(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// 恒时 hex 比较（长度不同立即 false；等长时全量异或累积，无早退分支）。
-fn consttime_eq_hex(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i].to_ascii_lowercase() ^ b[i].to_ascii_lowercase();
-    }
-    diff == 0
-}
-
 // ============ 单元测试（内存构造 .mox，不落临时 tar 文件） ============
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 测试用 secret（正式发布由 Kotlin 层 Keystore 派生）。
-    const SECRET: &[u8] = b"moxsh-test-secret";
+    /// 测试用签名种子（仅测试签名，不进入任何分发产物）。
+    const SIGN_SEED: [u8; 32] = [0x42u8; 32];
 
     /// 通用内存 tar 构造器（测试 7 的"无 manifest 裸包"也用它）。
     fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -573,8 +600,8 @@ mod tests {
         let mut all: Vec<(&str, Vec<u8>)> =
             vec![(ENTRY_MANIFEST, manifest_json.as_bytes().to_vec())];
         if sign {
-            let mac = hmac_sha256(SECRET, manifest_json.as_bytes());
-            let hex: String = mac.iter().map(|b| format!("{:02x}", b)).collect();
+            let (sig, _) = crate::ed25519::sign(&SIGN_SEED, manifest_json.as_bytes());
+            let hex: String = sig.iter().map(|b| format!("{:02x}", b)).collect();
             all.push((ENTRY_SIGNATURE, hex.into_bytes()));
         }
         all.extend(payload.iter().map(|(n, d)| (*n, d.to_vec())));
@@ -589,8 +616,8 @@ mod tests {
         tampered_json: &str,
         payload: &[(&str, &[u8])],
     ) -> Vec<u8> {
-        let mac = hmac_sha256(SECRET, original_json.as_bytes());
-        let hex: String = mac.iter().map(|b| format!("{:02x}", b)).collect();
+        let (sig, _) = crate::ed25519::sign(&SIGN_SEED, original_json.as_bytes());
+        let hex: String = sig.iter().map(|b| format!("{:02x}", b)).collect();
         let mut all: Vec<(&str, Vec<u8>)> = vec![
             (ENTRY_MANIFEST, tampered_json.as_bytes().to_vec()),
             (ENTRY_SIGNATURE, hex.into_bytes()),
@@ -649,25 +676,31 @@ mod tests {
         assert!(!m.purchased);
     }
 
-    // 2. 正确 secret 验签通过（tar.gz 兼容路径一并验证）。
+    /// 由测试签名种子派生公钥（公开值，仅用于单测）。
+    fn test_public_key() -> [u8; 32] {
+        let (_, pk) = crate::ed25519::sign(&SIGN_SEED, b"");
+        pk
+    }
+
+    // 2. 正确公钥验签通过（tar.gz 兼容路径一并验证）。
     #[test]
     fn test_verify_ok() {
+        let pk = test_public_key();
         let bytes = build_mox(&sample_manifest(), true, &sample_payload());
         // 纯 tar
         let pkg = MoxPackage::open_from_bytes_for_test(&bytes).unwrap();
-        assert!(pkg.verify(SECRET).unwrap());
+        assert!(pkg.verify_ed25519(&pk).unwrap());
         // 同内容打 gzip，open 按 magic 识别后验签结果一致
         let gz = gz_bytes(&bytes);
         let pkg_gz = MoxPackage::open_from_bytes_for_test(&gz).unwrap();
-        assert!(pkg_gz.verify(SECRET).unwrap());
+        assert!(pkg_gz.verify_ed25519(&pk).unwrap());
     }
 
-    // 2b. Ed25519 公钥验签：私钥签名、公钥随包外注入；篡改 manifest 必拒。
+    // 2b. Ed25519 公钥验签：私钥签名、公钥随包外注入；错误公钥 / 篡改 manifest 必拒。
     #[test]
     fn test_verify_ed25519_ok_and_rejects_tamper() {
-        let seed = [0x42u8; 32];
         let manifest = sample_manifest();
-        let (sig, pk) = crate::ed25519::sign(&seed, manifest.as_bytes());
+        let (sig, pk) = crate::ed25519::sign(&SIGN_SEED, manifest.as_bytes());
         let sig_hex: String = sig.iter().map(|b| format!("{b:02x}")).collect();
         let mut all = vec![
             (ENTRY_MANIFEST, manifest.as_bytes().to_vec()),
@@ -682,31 +715,26 @@ mod tests {
             !pkg.verify_ed25519(&[0u8; 32]).unwrap_or(false),
             "错误公钥应拒绝"
         );
-        // 旧 HMAC 验签不得误把 Ed25519 签名当通过（两种机制互不串味）。
-        assert!(!pkg.verify(SECRET).unwrap());
+        // 篡改 manifest（改版本号）但不重签——正确公钥也不过。
+        let tampered = manifest.replace("1.2.0", "9.9.9");
+        let bad = build_mox_tampered_manifest(&manifest, &tampered, &sample_payload());
+        let pkg_bad = MoxPackage::open_from_bytes_for_test(&bad).unwrap();
+        assert!(!pkg_bad.verify_ed25519(&pk).unwrap());
+        // open_verified 强制先验签，未通过直接返回 BadSignature。
+        assert!(matches!(
+            MoxPackage::open_verified(&pkg_bad.path, &pk),
+            Err(MoxError::BadSignature)
+        ));
     }
 
     // 3. 篡改 payload 后签名仍对 manifest——验签应仍通过（签名只覆盖 manifest，
     //    payload 完整性由商店侧 sha256 兜底；此处锁定"签名范围 = manifest"的语义）。
     #[test]
     fn test_verify_signature_covers_manifest_only() {
+        let pk = test_public_key();
         let bytes = build_mox(&sample_manifest(), true, &sample_payload());
         let pkg = MoxPackage::open_from_bytes_for_test(&bytes).unwrap();
-        assert!(pkg.verify(SECRET).unwrap());
-    }
-
-    // 4. 错误 secret / 篡改 manifest → 验签失败。
-    #[test]
-    fn test_verify_rejects_wrong_secret_or_tampered_manifest() {
-        let manifest = sample_manifest();
-        let bytes = build_mox(&manifest, true, &sample_payload());
-        let pkg = MoxPackage::open_from_bytes_for_test(&bytes).unwrap();
-        assert!(!pkg.verify(b"wrong-secret").unwrap());
-        // 篡改 manifest（改版本号）但不重签——正确 secret 也不过。
-        let tampered = manifest.replace("1.2.0", "9.9.9");
-        let bad = build_mox_tampered_manifest(&manifest, &tampered, &sample_payload());
-        let pkg_bad = MoxPackage::open_from_bytes_for_test(&bad).unwrap();
-        assert!(!pkg_bad.verify(SECRET).unwrap());
+        assert!(pkg.verify_ed25519(&pk).unwrap());
     }
 
     // 5. 条目列表：名字与大小齐全。
@@ -760,8 +788,8 @@ mod tests {
         // 手工构造含恶意 symlink 的 .mox：build_tar 只写普通文件，
         // 这里直接用 tar::Builder 的 append_link 造 "payload/evil -> 逃逸目标"。
         let manifest = sample_manifest();
-        let mac = hmac_sha256(SECRET, manifest.as_bytes());
-        let hex: String = mac.iter().map(|b| format!("{:02x}", b)).collect();
+        let (sig, _) = crate::ed25519::sign(&SIGN_SEED, manifest.as_bytes());
+        let hex: String = sig.iter().map(|b| format!("{:02x}", b)).collect();
         let mut builder = tar::Builder::new(Vec::new());
         for (name, data) in [
             (ENTRY_MANIFEST, manifest.as_bytes().to_vec()),
@@ -888,6 +916,101 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             MoxPackage::open(&path)
         }
+    }
+
+    /// 构造声明任意 size 的 tar 头（不写实际数据）。
+    fn tar_header(name: &str, declared: u64) -> [u8; 512] {
+        let mut header = [0u8; 512];
+        header[0..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_field = format!("{:011o}\0", declared);
+        header[124..136].copy_from_slice(size_field.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|&b| b as u32).sum();
+        header[148..156].copy_from_slice(format!("{:06o}\0 ", sum).as_bytes());
+        header
+    }
+
+    /// 构造只写 tar 头、不写实际内容的恶意包（声明任意 size）。
+    /// 用于验证在按声明 size 分配内存之前就被拒绝，无需真实占用大内存/磁盘。
+    fn build_tar_headers(entries: &[(&str, u64)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, declared) in entries {
+            out.extend_from_slice(&tar_header(name, *declared));
+            out.extend_from_slice(&[0u8; 512]); // 仅一个数据块
+        }
+        out.extend_from_slice(&[0u8; 1024]); // tar 结束块
+        out
+    }
+
+    /// 用稀疏文件构造多个大声明条目的 tar，跳过数据时只需 seek，不占真实磁盘。
+    fn build_sparse_tar(entries: &[(&str, u64)]) -> PathBuf {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "moxsh-sparse-{}-{}.mox",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut f = fs::File::create(&path).unwrap();
+        let mut off: u64 = 0;
+        for (name, declared) in entries {
+            f.seek(SeekFrom::Start(off)).unwrap();
+            f.write_all(&tar_header(name, *declared)).unwrap();
+            off += 512 + declared; // declared 为 512 的倍数
+        }
+        f.set_len(off + 1024).unwrap();
+        path
+    }
+
+    // 10. 恶意超大 size 声明（manifest / signature / 累计总量）必须在分配前拒绝。
+    #[test]
+    fn test_rejects_oversized_declared_sizes_before_allocation() {
+        let manifest_bomb = build_tar_headers(&[(ENTRY_MANIFEST, 128 * 1024 * 1024)]);
+        assert!(matches!(
+            MoxPackage::open_from_bytes_for_test(&manifest_bomb),
+            Err(MoxError::EntryTooLarge(_))
+        ));
+
+        let sig_bomb = build_tar_headers(&[(ENTRY_SIGNATURE, 1024 * 1024)]);
+        assert!(matches!(
+            MoxPackage::open_from_bytes_for_test(&sig_bomb),
+            Err(MoxError::EntryTooLarge(_))
+        ));
+
+        // 单条目均在上限内，但累计超过 MAX_TOTAL_SIZE。
+        let total_bomb = build_sparse_tar(&[
+            ("payload/a.bin", MAX_ENTRY_SIZE),
+            ("payload/b.bin", MAX_ENTRY_SIZE),
+            ("payload/c.bin", MAX_ENTRY_SIZE),
+            ("payload/d.bin", MAX_ENTRY_SIZE),
+            ("payload/e.bin", MAX_ENTRY_SIZE),
+        ]);
+        assert!(matches!(
+            MoxPackage::open(&total_bomb),
+            Err(MoxError::EntryTooLarge(_))
+        ));
+        let _ = fs::remove_file(&total_bomb);
+    }
+
+    // 11. open_verified 对合法签名包返回成功，且同样拒绝超大声明。
+    #[test]
+    fn test_open_verified_accepts_signed_package() {
+        let pk = test_public_key();
+        let bytes = build_mox(&sample_manifest(), true, &sample_payload());
+        let path = {
+            let pkg = MoxPackage::open_from_bytes_for_test(&bytes).unwrap();
+            pkg.path.clone()
+        };
+        let verified = MoxPackage::open_verified(&path, &pk).unwrap();
+        assert!(verified.verify_ed25519(&pk).unwrap());
     }
 
     /// gzip 压缩字节（tar.gz 兼容路径测试用）。

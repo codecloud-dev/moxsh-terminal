@@ -18,6 +18,7 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODULE="$REPO_ROOT/moxsh/plugins/plugin-store/src"
 POLICY="$MODULE/main/java/com/moxsh/plugin/store/PluginVersionPolicy.kt"
+STORE_CONFIG="$MODULE/main/java/com/moxsh/plugin/store/StoreConfig.kt"
 TEST="$MODULE/test/java/com/moxsh/plugin/store/PluginVersionPolicyTest.kt"
 
 # 定位 Kotlin 编译器 jar：优先 KOTLIN_HOME，再扫描常见 Gradle 安装目录。
@@ -57,7 +58,7 @@ trap 'rm -rf "$OUT"' EXIT
 echo "=== 编译生产策略类 + 测试（K2JVMCompiler）==="
 "$JAVA_BIN" -cp "$CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
     -no-stdlib -no-reflect -classpath "$STDLIB" \
-    "$POLICY" "$TEST" -d "$OUT" || { echo "✗ 编译失败" >&2; exit 1; }
+    "$POLICY" "$STORE_CONFIG" "$TEST" -d "$OUT" || { echo "✗ 编译失败" >&2; exit 1; }
 
 echo "=== 运行 com.moxsh.plugin.store.PluginVersionPolicyTestKt ==="
 "$JAVA_BIN" -cp "$OUT:$STDLIB" com.moxsh.plugin.store.PluginVersionPolicyTestKt

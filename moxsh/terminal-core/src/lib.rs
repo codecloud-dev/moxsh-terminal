@@ -762,45 +762,7 @@ unsafe extern "C" fn moxsh_mox_open_impl(
     }
 }
 
-/// 验签（HMAC-SHA256(secret, manifest 原始字节)，复用 crypto.rs）。
-/// 返回 0=通过 / -5=签名不符 / 负错误码（-4 非 .mox 等）。
-///
-/// # Safety
-/// `handle` 必须来自 [`moxsh_mox_open`] 且未释放；`secret` 指向合法字符串。
-#[no_mangle]
-pub unsafe extern "C" fn moxsh_mox_verify(
-    handle: *mut moxpkg::MoxPackage,
-    secret: *const c_char,
-) -> c_int {
-    // P3 panic 屏障：C-ABI 入口禁止 unwind（extern "C" 边界 unwind 是 UB/abort），
-    // 异常折叠为 -99（MOXSH_ERR_PANIC）。
-    ffi_guard_ex(
-        move || unsafe { moxsh_mox_verify_impl(handle, secret) },
-        MOXSH_ERR_PANIC,
-    )
-}
-
-unsafe extern "C" fn moxsh_mox_verify_impl(
-    handle: *mut moxpkg::MoxPackage,
-    secret: *const c_char,
-) -> c_int {
-    // SAFETY：FFI thin wrapper——契约见函数 # Safety 文档；整体即不安全上下文。
-    unsafe {
-        if handle.is_null() {
-            return -1;
-        }
-        let Some(secret) = read_opt_cstr(secret) else {
-            return -1;
-        };
-        match (*handle).verify(secret.as_bytes()) {
-            Ok(true) => 0,
-            Ok(false) => -5,
-            Err(e) => e.to_code(),
-        }
-    }
-}
-
-/// Ed25519 公钥验签（推荐入口）：公钥以 64 位 hex 传入，APK 内不持有私钥/共享密钥。
+/// Ed25519 公钥验签（.mox 包唯一验签入口）：公钥以 64 位 hex 传入，APK 内不持有私钥/共享密钥。
 /// 返回 0=通过 / -5=签名不符 / 负错误码（-4 非 .mox 等）。
 ///
 /// # Safety

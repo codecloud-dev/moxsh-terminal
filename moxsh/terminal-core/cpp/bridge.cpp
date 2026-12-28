@@ -27,7 +27,6 @@ extern "C" {
                               int* row, int* col);
     int   moxsh_paste_wrap(const char* text, int enabled, char* out, size_t cap);
     int   moxsh_mox_open(const char* path, void** out_handle);
-    int   moxsh_mox_verify(void* handle, const char* secret);
     int   moxsh_mox_verify_ed25519(void* handle, const char* public_key_hex);
     int   moxsh_mox_extract(void* handle, const char* out_dir);
     int   moxsh_mox_list(void* handle, char* out, size_t cap);
@@ -273,15 +272,6 @@ Java_com_moxsh_shared_MoxPackage_nativeOpen(JNIEnv* env, jclass, jstring path) {
 extern "C" JNIEXPORT void JNICALL
 Java_com_moxsh_shared_MoxPackage_nativeClose(JNIEnv*, jclass, jlong handle) {
     moxsh_mox_close(reinterpret_cast<void*>(handle));
-}
-
-extern "C" JNIEXPORT jint JNICALL
-Java_com_moxsh_shared_MoxPackage_nativeVerify(JNIEnv* env, jclass,
-                                              jlong handle, jstring secret) {
-    const char* s = env->GetStringUTFChars(secret, nullptr);
-    int rc = moxsh_mox_verify(reinterpret_cast<void*>(handle), s);
-    env->ReleaseStringUTFChars(secret, s);
-    return rc;
 }
 
 extern "C" JNIEXPORT jint JNICALL

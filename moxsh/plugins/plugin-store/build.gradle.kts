@@ -22,6 +22,12 @@ val rawPublicKey: String? =
         ?: localProps.getProperty("MOX_STORE_PUBLIC_KEY")
 // 开发期公钥：仅 debug / 编译验证允许回退，release 产物要求显式注入（见末尾守卫）。
 val DEV_PUBLIC_KEY = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+// 商店云源基址：环境变量 / local.properties 覆盖，缺省为公开域名。
+val storeBaseUrl: String = (
+    System.getenv("MOX_STORE_BASE_URL")
+        ?: localProps.getProperty("MOX_STORE_BASE_URL")
+        ?: "https://store.moxsh.app/v1"
+    ).trim().trimEnd('/')
 
 android {
     namespace = "com.moxsh.plugin.store"
@@ -32,6 +38,7 @@ android {
         // debug / 未配置时回退开发公钥；release 产物会在末尾守卫处直接构建失败。
         val storePublicKey = rawPublicKey ?: DEV_PUBLIC_KEY
         buildConfigField("String", "MOX_STORE_PUBLIC_KEY", "\"$storePublicKey\"")
+        buildConfigField("String", "MOX_STORE_BASE_URL", "\"$storeBaseUrl\"")
     }
 
     buildTypes {
@@ -52,7 +59,7 @@ android {
 
     buildFeatures {
         compose = true
-        // MOX_STORE_PUBLIC_KEY 走 buildConfigField 注入，必须显式开特性
+        // BuildConfig 字段（验签公钥 / 商店基址）走 buildConfigField 注入，必须显式开特性
         // （AGP 8 默认关闭，漏开报 "defaultConfig contains custom BuildConfig
         // fields, but the feature is disabled"）
         buildConfig = true
