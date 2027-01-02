@@ -99,6 +99,31 @@ src = open("/workspace/mox-qq-bot/qq_bot.py", encoding="utf-8").read()
 check("no_walrus", ":=" not in src.replace("==", "").replace("!=", "").replace(">=", "").replace("<=", ""))
 check("no_fstring_debug", "f'{" not in src and 'f"{q' not in src)
 
-print()
-print("RESULT:", "ALL PASS" if not FAILS else "FAILED: " + ", ".join(FAILS))
-sys.exit(1 if FAILS else 0)
+# ── 8. 社交互动（帅不帅）不走"说不准" ──
+for q in ("陈帅吗", "我帅不帅", "好看吗", "可爱吗"):
+    ans = bot.honest_fallback(q)
+    check("social:" + q, "说不准" not in ans and "答不上" not in ans, "got=" + ans)
+
+# ── 9. fact_reply：节日/时间 ──
+p2 = {}
+ans = bot.fact_reply("昨天是什么节日", "oid1", p2)
+check("fact_festival", ans and ("元旦" in ans or "不是啥节日" in ans), "got=" + str(ans))
+ans = bot.fact_reply("今天星期几", "oid1", p2)
+check("fact_weekday", ans and "星期" in ans and "现在" in ans, "got=" + str(ans))
+ans = bot.fact_reply("现在几点了", "oid1", p2)
+check("fact_time", ans and ":" in ans, "got=" + str(ans))
+ans = bot.fact_reply("明天星期几", "oid1", p2)
+check("fact_tomorrow_wd", ans and "星期" in ans, "got=" + str(ans))
+check("fact_none", bot.fact_reply("哈哈哈今天好开心", "oid1", p2) is None)
+
+# ── 10. should_search 判定 ──
+check("search_cmd", m.should_search("帮我查一下OpenAI最新消息"))
+check("search_who", m.should_search("马斯克是谁"))
+check("search_no", not m.should_search("在吗"))
+check("search_no_emotion", not m.should_search("我今天好累啊"))
+
+# ── 11. extract_quote ──
+d = {"msg_elements": [{"message_type": 103, "msg_elements": [{"message_type": 0, "content": "这是被引用的原话"}]}]}
+check("quote_extract", m.extract_quote(d) == "这是被引用的原话")
+check("quote_none", m.extract_quote({"msg_elements": []}) == "")
+

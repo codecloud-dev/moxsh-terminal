@@ -18,6 +18,7 @@ import select
 import socket
 import ssl
 import struct
+import subprocess
 import threading
 import time
 import urllib.error
@@ -157,9 +158,10 @@ def bind_headers(action):
 # 896MiB 机器上 0.5B 提示词一长就 swap 超时：人格必须「短红线 + 1~2 组短例」
 CHAT_SYSTEM = (
     "你是他QQ上认识很久的搭子，短句口语，站他这边接话，不给建议不祝福，"
-    "禁「请/请问/祝你/我理解/建议/注意休息/当然可以」。\n"
-    "例：加班到这么晚烦死了 → 这么晚还在扛啊…临时又加需求了？\n"
-    "例：在干嘛呀 → 刚发呆来着，一喊我就醒了～"
+    "禁「请/请问/祝你/我理解/建议/注意休息/当然可以」。一次最多两句短话，"
+    "句末正常用标点。\n"
+    "例：加班到这么晚烦死了 → 这么晚还在扛啊。临时又加需求了？\n"
+    "例：在干嘛呀 → 刚发呆来着。一喊我就醒了～"
 )
 
 EMPATHY_SYSTEM = (
@@ -198,6 +200,248 @@ def is_robotic(text):
     return bool(ROBOTIC_RE.search(str(text or "")))
 
 
+# ── 现实事实：节日 / 天气（0.5B 学不会的东西由代码直接答）──
+FIXED_FESTIVALS = {
+    (1, 1): "元旦", (2, 14): "情人节", (3, 8): "妇女节", (3, 12): "植树节",
+    (4, 1): "愚人节", (5, 1): "劳动节", (5, 4): "青年节", (6, 1): "儿童节",
+    (7, 1): "建党节", (8, 1): "建军节", (9, 10): "教师节", (10, 1): "国庆节",
+    (12, 24): "平安夜", (12, 25): "圣诞节", (12, 31): "跨年夜",
+}
+LUNAR_FESTIVALS = {
+    "2025-01-28": "除夕", "2025-01-29": "春节", "2025-02-12": "元宵节",
+    "2025-04-04": "清明节", "2025-05-31": "端午节", "2025-10-06": "中秋节",
+    "2026-02-16": "除夕", "2026-02-17": "春节", "2026-03-03": "元宵节",
+    "2026-04-05": "清明节", "2026-06-19": "端午节", "2026-09-25": "中秋节",
+    "2027-02-05": "除夕", "2027-02-06": "春节", "2027-02-20": "元宵节",
+    "2027-04-05": "清明节", "2027-06-09": "端午节", "2027-09-15": "中秋节",
+    "2028-01-25": "除夕", "2028-01-26": "春节", "2028-02-09": "元宵节",
+    "2028-04-04": "清明节", "2028-05-28": "端午节", "2028-10-03": "中秋节",
+}
+
+
+def festival_of(d):
+    """返回某天的节日名，没有就 None。"""
+    key = "%04d-%02d-%02d" % (d.year, d.month, d.day)
+    if key in LUNAR_FESTIVALS:
+        return LUNAR_FESTIVALS[key]
+    if (d.month, d.day) in FIXED_FESTIVALS:
+        return FIXED_FESTIVALS[(d.month, d.day)]
+    if d.month == 5 and d.weekday() == 6 and 8 <= d.day <= 14:
+        return "母亲节"
+    if d.month == 6 and d.weekday() == 6 and 15 <= d.day <= 21:
+        return "父亲节"
+    return None
+
+
+WMO_DESC = {
+    0: "晴", 1: "晴间多云", 2: "多云", 3: "阴", 45: "雾", 48: "雾凇",
+    51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨", 56: "冻毛毛雨", 57: "冻毛毛雨",
+    61: "小雨", 63: "中雨", 65: "大雨", 66: "冻雨", 67: "冻雨",
+    71: "小雪", 73: "中雪", 75: "大雪", 77: "雪粒",
+    80: "阵雨", 81: "阵雨", 82: "强阵雨", 85: "阵雪", 86: "阵雪",
+    95: "雷阵雨", 96: "雷暴带冰雹", 99: "雷暴带冰雹",
+}
+
+
+def weather_text(city):
+    """Open-Meteo（免 key）查城市实时天气，返回一口语短句；失败返回 None。"""
+    try:
+        u = ("https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&format=json&name=" +
+             urllib.parse.quote(str(city)))
+        with urllib.request.urlopen(u, timeout=8) as r:
+            g = json.loads(r.read().decode("utf-8"))
+        res = g.get("results") or []
+        if not res:
+            return None
+        lat, lon = res[0].get("latitude"), res[0].get("longitude")
+        w = ("https://api.open-meteo.com/v1/forecast?latitude=" + str(lat) + "&longitude=" + str(lon) +
+             "&current=temperature_2m,apparent_temperature,weather_code,relative_humidity_2m,wind_speed_10m"
+             "&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto")
+        with urllib.request.urlopen(w, timeout=10) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        cur = d.get("current") or {}
+        t = cur.get("temperature_2m")
+        if t is None:
+            return None
+        wc = cur.get("weather_code")
+        desc = WMO_DESC.get(int(wc) if wc is not None else 0, "多云")
+        parts = [str(city) + "现在" + desc + "，" + str(int(round(t))) + "℃"]
+        at = cur.get("apparent_temperature")
+        if at is not None and abs(float(at) - float(t)) >= 3:
+            parts.append("体感" + str(int(round(at))) + "℃")
+        dly = d.get("daily") or {}
+        hi = (dly.get("temperature_2m_max") or [None])[0]
+        lo = (dly.get("temperature_2m_min") or [None])[0]
+        if hi is not None and lo is not None:
+            parts.append("今天 " + str(int(round(lo))) + "~" + str(int(round(hi))) + "℃")
+        s = "，".join(parts)
+        if float(t) <= 0:
+            s += "，冷得很，别冻着"
+        elif float(t) >= 33:
+            s += "，热得够呛，少在外面晒"
+        elif desc in ("小雨", "中雨", "大雨", "阵雨", "雷阵雨"):
+            s += "，出门记得带伞"
+        return s
+    except Exception:
+        return None
+
+
+# ── 联网搜索：机器人自己决定搜不搜，国外源（DDG / 维基）服务器直连 ──
+SEARCH_CMD_RE = re.compile(
+    r"搜(一下|索|下)|查(一下|下|查查)|百度一下|谷歌|google|bing|上网查|网上查|帮我查|帮忙查|查一下", re.I)
+SEARCH_TOPIC_RE = re.compile(
+    r"最新|新闻|热搜|刚出|刚刚发布|上映|发售|上线|开售|比分|战况|总决赛|决赛|"
+    r"多大年纪|多少岁|汇率|股价|多少钱|降价|涨|发生了什么|出什么事|怎么回事|"
+    r"怎么了|什么情况|新(版|款|机)|ov发布会|下载|哪(里|儿)能", re.I)
+
+
+def should_search(text):
+    """显式要求搜，或时效/知识类问题才联网；闲聊情绪代码不搜。"""
+    t = (text or "").strip()
+    if not t or len(t) > 60 or len(t) < 4:
+        return False
+    if CODE_RE.search(t) or SERVER_CONTROL_RE.search(t):
+        return False
+    if SEARCH_CMD_RE.search(t):
+        return True
+    if QUESTION_RE.search(t) and SEARCH_TOPIC_RE.search(t):
+        return True
+    if re.search(r"([\u4e00-\u9fa5A-Za-z0-9]{2,12})(是谁|是什么|什么意思|什么来头|多大岁)", t):
+        return True
+    return False
+
+
+def _strip_tags(s):
+    s = re.sub(r"<[^>]+>", "", str(s or ""))
+    s = s.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+    s = s.replace("&quot;", '"').replace("&#39;", "'").replace("&hellip;", "…")
+    return s.strip()
+
+
+def _http_get(url, timeout=10):
+    """用系统 curl 抓网页。本机 Python 的 TLS 指纹/UA 会被维基与 DDG 判成机器人
+    （403 / 429 / 202 空壳），换 curl 就 200，实测差异明显。"""
+    try:
+        out = subprocess.check_output(
+            ["curl", "-s", "--max-time", str(int(timeout)),
+             "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/120 Safari/537.36", url],
+            timeout=timeout + 4)
+        return out.decode("utf-8", "ignore")
+    except Exception:
+        return ""
+
+
+def search_web(query, n=3):
+    """DuckDuckGo 即时回答 API（免 key），返回 [(标题, 摘要), ...]；失败返回 []。"""
+    try:
+        q = urllib.parse.quote(str(query)[:80])
+        raw = _http_get("https://api.duckduckgo.com/?q=" + q +
+                        "&format=json&no_html=1&skip_disambig=1", timeout=9)
+        if not raw:
+            return []
+        d = json.loads(raw)
+        out = []
+        ab = _strip_tags(d.get("AbstractText") or "")
+        if ab:
+            out.append((_strip_tags(d.get("Heading") or str(query)) or str(query), ab[:200]))
+        ans = _strip_tags(d.get("Answer") or "")
+        if ans:
+            out.append(("直接答案", ans[:120]))
+        for it in (d.get("RelatedTopics") or []):
+            if isinstance(it, dict) and it.get("Text"):
+                txt = _strip_tags(str(it.get("Text")))[:180]
+                out.append((txt[:24], txt))
+            if len(out) >= n:
+                break
+        return out[:n]
+    except Exception:
+        return []
+
+
+def wiki_summary(query):
+    """中文维基百科词条简介（免 key，走 curl），查「XX是谁/是什么」最准；失败返回 None。"""
+    try:
+        q = urllib.parse.quote(str(query)[:60])
+        raw = _http_get("https://zh.wikipedia.org/w/api.php?action=query&list=search&srsearch=" +
+                        q + "&format=json&srlimit=1&utf8=1&uselang=zh-cn", timeout=9)
+        if not raw:
+            return None
+        d = json.loads(raw)
+        hits = ((d.get("query") or {}).get("search") or [])
+        if not hits:
+            return None
+        title = urllib.parse.quote(hits[0].get("title") or "")
+        raw2 = _http_get("https://zh.wikipedia.org/w/api.php?action=query&prop=extracts&exintro"
+                         "&explaintext&format=json&redirects=1&uselang=zh-cn&titles=" + title, timeout=9)
+        if not raw2:
+            return None
+        d2 = json.loads(raw2)
+        pages = ((d2.get("query") or {}).get("pages") or {})
+        for _, page in pages.items():
+            ext = str(page.get("extract") or "").strip()
+            if ext:
+                ext = re.sub(r"\s+", " ", ext)
+                return ext[:150]
+        return None
+    except Exception:
+        return None
+
+
+def _clean_entity(x):
+    """「帮我查一下马斯克是谁」→「马斯克」：剥掉聊天里的动词前缀。"""
+    x = (x or "").strip()
+    for _ in range(5):
+        y = re.sub(r"^(?:帮我|帮忙|给我|麻烦你?|请问|你|查一下|查查|查询|搜一下|搜搜|搜索|"
+                   r"搜|看一下|看看|告诉我|说说|知道|那个|这个)", "", x).strip()
+        if y == x:
+            break
+        x = y
+    return x
+
+
+def wiki_direct_answer(found):
+    """百科资料直接把原话摆出来，0.5B 嘴不严容易把事实说歪，这种题不用它转述。"""
+    m = re.match(r"「(.+?)」词条：(.+)", str(found or ""))
+    if not m:
+        return ""
+    ent, body = m.group(1), m.group(2)
+    body = re.sub(r"（[^）]*）|\([^)]*\)", "", body).strip(" ，、,")
+    segs = [x.strip(" ，、,") for x in re.split(r"[。；;]", body) if x.strip(" ，、,")]
+    desc = ""
+    for x in segs[:3]:
+        if len(x) >= 6:
+            desc = x
+            break
+    if not desc:
+        return ""
+    return random.choice([ent + "啊，", ent + "？", "查了下，" + ent + "是"]) + desc[:70] + "。"
+
+
+def lookup_web(text):
+    """按问题类型查网：是谁/是什么 → 维基优先；否则 DDG。
+    返回可直接注入模型的资料串；失败返回 None。"""
+    t = (text or "").strip()
+    m = re.search(r"([\u4e00-\u9fa5A-Za-z0-9]{2,12})(是谁|是什么|的资料|的介绍)", t)
+    ent = _clean_entity(m.group(1)) if m else ""
+    if not ent:
+        m2 = re.search(r"(?:查一下|查查|搜一下|搜搜|搜索|查|搜)\s*([\u4e00-\u9fa5A-Za-z0-9]{2,12})", t)
+        ent = _clean_entity(m2.group(1)) if m2 else ""
+    if ent:
+        w = wiki_summary(ent)
+        if w:
+            return "「" + ent + "」词条：" + w
+    q = t
+    res = search_web(q)
+    if res:
+        return "；".join(ti + "：" + sn for ti, sn in res[:2])
+    if ent:
+        res = search_web(ent)
+        if res:
+            return "；".join(ti + "：" + sn for ti, sn in res[:2])
+    return None
+
+
 def context_system(name, key, p, mem=None):
     """把称呼、时间、最近聊过的事显式塞进上下文，解决小模型上下文断裂。"""
     now = dt.datetime.now(TZ)
@@ -222,6 +466,12 @@ SERVER_CONTROL_RE = re.compile(
 EMOTION_RE = re.compile(
     r"烦|累了|好累|崩溃|难过|委屈|难受|伤心|焦虑|压力|失眠|睡不着|emo|哭|"
     r"撑不住|不想干|太难了|受够了|心态炸|破防|低落|心累|烦死|憋屈|孤独", re.I
+)
+
+# 社交互动（求夸/求捧场）：不是事实问题，绝不能答「说不准」
+SOCIAL_RE = re.compile(
+    r"帅不帅|帅吗|帅不|好看吗|好看不|美不美|美吗|可爱吗|可爱不|牛不牛|厉害吗|强吗|"
+    r"酷吗|酷不酷|帅么|美么|好看么|有魅力吗|像不像|像吗|可爱么", re.I
 )
 
 # 疑问句/事实性提问：模型答不上时宁可老实承认，绝不拿「接着说～」糊弄
@@ -725,7 +975,7 @@ def local_model_call(model, messages, system, max_chars, predict, temperature, n
     流式首 token 即回，长上下文裁剪到最近 4 条防 swap。"""
     # 0.5B 在长上下文下会 swap 超时：只留最近 4 条、每条截 90 字（群消息带说话人名）
     short_msgs = [{"role": m.get("role", "user"), "content": str(m.get("content") or "")[:90]}
-                  for m in messages[-4:] if m.get("role") in ("user", "assistant")]
+                  for m in messages[-6:] if m.get("role") in ("user", "assistant")]
     msgs = [{"role": "system", "content": system}] + short_msgs
     body = {
         "model": model,
@@ -863,6 +1113,8 @@ class Bot(object):
         self._token_exp = 0.0
         self._tlock = threading.Lock()
         self._seq = {}
+        self._last_search = {}
+        self.login_steps = {}
 
     def token(self):
         with self._tlock:
@@ -957,7 +1209,7 @@ class Bot(object):
             if seg:
                 parts.append(seg)
         # 两个以上自然短句就按真人节奏连发（有节制，不每次都拆）
-        if len(parts) >= 2 and len(s) >= 12 and random.random() < split_chance:
+        if len(parts) >= 2 and len(s) >= 10 and random.random() < split_chance:
             if len(parts) >= 3 and random.random() < 0.4:
                 cuts = [parts[0], "".join(parts[1:-1]), parts[-1]]
             else:
@@ -1383,10 +1635,15 @@ class Bot(object):
         text = re.sub(r"\[表情[:：]?[^\]]+\]", "", raw_content).strip()
         # 群里 @机器人 签到 / @机器人 /签到：把官方 <@openid> 占位剥掉再走命令匹配
         text = re.sub(r"<@!?[0-9A-Za-z_-]{6,}>", "", text).strip()
+        # 群里喊它名字不算内容：「机器人你在干嘛」→「你在干嘛」
+        text = re.sub(r"^(?:机器人|小助手|搭子|小[mM]|mox)[，,、:：\s]*", "", text, flags=re.I).strip() or text
         if not text and asr:
             text = asr
         if nudge and not text:
             text = "戳一戳"
+        # 引用消息：他能看懂「引用了谁说的话」再回应
+        quote = extract_quote(d)
+        quoted_text = ("（他引用了一条消息说：「" + quote[:50] + "」）" if quote else "") + text
 
         p = self.mem.profile(oid)
         if name:
@@ -1480,24 +1737,45 @@ class Bot(object):
         # 全量群消息：每条都进群公共上下文（带说话人），插话决策共用
         if is_group:
             speaker = name or ("群友_" + oid[:6])
-            self.mem.append("group:" + target + ":all", "user", speaker + "：" + text[:120])
+            self.mem.append("group:" + target + ":all", "user", speaker + "：" + quoted_text[:120])
         speak = True
         if ev_type == "GROUP_MESSAGE_CREATE" and not is_at:
-            mentioned = ("<@" in raw_content) or ("@" in raw_content and ("机器人" in text or "搭子" in text))
-            # 没被 @ 时机器人自己判断：话题热（提问/情绪/梗/新名词）多看一眼，
-            # 闲聊随机飘过；刚插过话就安静一阵，像真人一样有时搭腔有时潜水
-            hot = bool(explicit or mood or nudge or CODE_RE.search(text) or
-                       QUESTION_RE.search(text) or
-                       re.search(r"笑死|卧槽|我靠|绝了|离谱|厉害|真的假的|牛|新[歌片游]|上架|发布", text))
+            # 不一定要 @：叫它名字、引用它的话、顺着它刚才的话接着说，都算在跟它说话
+            prev = self.mem.history("group:" + target + ":all", 6)
+            last_bot = ""
+            for x in reversed(prev):
+                if x.get("r") == "bot":
+                    last_bot = str(x.get("c") or "")
+                    break
+            quoted_to_me = bool(quote and last_bot and
+                                (quote[:8] in last_bot or last_bot[:8] in quote))
+            called = bool(
+                "<@" in raw_content
+                or re.search(r"机器人|小助手|搭子|小[mM]|mox|bot", raw_content, re.I)
+                or re.search(r"^(@?[\u4e00-\u9fa5\w-]{1,8})?\s*(喂|哎|诶)[，,、\s]*你", text)
+                or re.search(r"^(你说|你觉得|你看|你帮|你以为|你说呢|你怎么看|你行吗|你会吗)", text)
+                or ("@" in raw_content and ("机器人" in text or "搭子" in text))
+            )
             with LOCK:
                 last_chatter = float(self.mem.db["group_chatter"].get(target) or 0)
-            cooled = time.time() - last_chatter > 420
-            speak = mentioned or (cooled and hot and random.random() < 0.22) or \
-                    (cooled and random.random() < 0.04)
+            gap = time.time() - last_chatter
+            hot = bool(explicit or mood or nudge or CODE_RE.search(text) or
+                       QUESTION_RE.search(text) or SOCIAL_RE.search(text) or should_search(text) or
+                       re.search(r"笑死|卧槽|我靠|绝了|离谱|厉害|真的假的|牛|新[歌片游]|上架|发布", text))
+            # 刚跟它聊完（例：它回一句、你接着补下一句）→ 几乎都接住，别装死
+            following_up = gap < 150 and (bool(QUESTION_RE.search(text)) or bool(mood) or len(text) <= 30)
+            if called or quoted_to_me:
+                speak = True
+            elif following_up:
+                speak = random.random() < 0.93
+            elif hot:
+                speak = gap > 60 and random.random() < 0.55
+            else:
+                speak = gap > 420 and random.random() < 0.06
             if not speak:
                 return
 
-        self.mem.append(key, "user", text or ("[表情包]" if has_image else "[表情]"))
+        self.mem.append(key, "user", quoted_text or ("[表情包]" if has_image else "[表情]"))
 
         if nudge:
             u = STICKERS.search("调皮", force=True)
@@ -1543,6 +1821,36 @@ class Bot(object):
                     return
 
         ctx = context_system(name, key, p, self.mem)
+
+        # 现实事实快答（天气/时间/日期/节日）：代码直答，不让 0.5B 瞎猜
+        fact = self.fact_reply(text, oid, p)
+        if fact:
+            self.send_with_mood(scope, target, fact, msg_id, key, chance=0.0)
+            if is_group:
+                self.mem.append("group:" + target + ":all", "bot", fact)
+            return
+
+        # 求夸/社交梗（帅不帅/好看吗）：按朋友口吻接，不交给 0.5B 瞎评长相
+        if SOCIAL_RE.search(text) and len(text) <= 30:
+            subj = ""
+            mm = re.search(r"(?:^|[@\s，,。：:])([\u4e00-\u9fa5A-Za-z0-9_]{2,6})"
+                           r"(?:帅|好看|美|可爱|酷|牛|厉害|强|像不像|像)", text)
+            if mm:
+                subj = mm.group(1).rstrip("帅不美可爱吗呢呀啊挺好的")
+            if re.search(r"我(帅|好看|美|可爱|酷|牛|厉害|强)|我帅不|我像", text):
+                ans = random.choice(["那还用问，必须的 😏", "帅啊，这问题问得有点多余哈 😂",
+                                     "你自己心里没数吗，妥妥的 ✨", "必须的，今天尤其帅 😄"])
+            elif subj and subj not in ("你", "他", "她", "它", "这个人", "那个人"):
+                ans = subj + "啊？" + random.choice(["帅的，你朋友能差哪儿去 😄", "还行吧哈哈，反正没我帅 😏",
+                                                    "挺精神一个人，夸就完事了 😄", "我听着都替他高兴 😂"])
+            elif "你" in text:
+                ans = random.choice(["我啊？凑合看吧，主要靠嘴皮子吃饭 😂", "我？一个嘴碎的搭子而已，别夸我 😄"])
+            else:
+                ans = random.choice(["帅啊，这还用想 😏", "那必须的，别谦虚 😄", "挺行的，我站他 😏"])
+            self.send_with_mood(scope, target, ans, msg_id, key, chance=0.0)
+            if is_group:
+                self.mem.append("group:" + target + ":all", "bot", ans)
+            return
 
         if mood:
             self.mem.remember_mood(oid, text)
@@ -1604,11 +1912,30 @@ class Bot(object):
         if is_deep and random.random() < 0.35:
             self.send_text(scope, target, "我想想哈～", msg_id)
             time.sleep(0.35)
-        ans = model_reply(messages, fallback="", max_chars=110, deep=is_deep, ctx=ctx)
+        # 联网搜索：显式指令或时效/知识类问题才搜（机器人自己决定），资料喂给模型
+        search_extra = ""
+        if should_search(text):
+            with LOCK:
+                if not hasattr(self, "_last_search"):
+                    self._last_search = {}
+                last_s = float(self._last_search.get(key) or 0)
+                self._last_search[key] = time.time()
+            if time.time() - last_s > 15:
+                found = lookup_web(text)
+                if found:
+                    search_extra = found[:180]
+                    messages.append({"role": "system",
+                                     "content": "你刚上网查到的资料（回答以此为准，别编造）：" + search_extra})
+        ans = wiki_direct_answer(search_extra) if search_extra else ""
         if not ans:
-            # 模型挂掉的应急：疑问句老实承认答不上（绝不答非所问），寒暄走规则表
-            log("LOCAL MODEL DOWN -> honest fallback")
-            ans = self.honest_fallback(text)
+            ans = model_reply(messages, fallback="", max_chars=110, deep=is_deep, ctx=ctx)
+        if not ans:
+            if search_extra:
+                ans = "查了下，" + search_extra[:80]
+            else:
+                # 模型挂掉的应急：疑问句老实承认答不上（绝不答非所问），寒暄走规则表
+                log("LOCAL MODEL DOWN -> honest fallback")
+                ans = self.honest_fallback(text)
         self.send_with_mood(scope, target, ans, msg_id, key,
                             chatting_image=has_image, chance=0.0, hist=hist)
         if is_group:
@@ -1619,6 +1946,14 @@ class Bot(object):
         fast = self.quick_reply(text, only_rules=True)
         if fast:
             return fast[0]
+        # 求夸/求捧场的社交互动：像朋友一样接梗，绝不「说不准」
+        if SOCIAL_RE.search(text or ""):
+            return random.choice([
+                "那还用问，必须的 😏",
+                "帅啊，还用问？你心里不早有数了 😂",
+                "可以可以，这波稳的 ✨",
+                "别谦虚了，就是你了 😄",
+            ])
         if QUESTION_RE.search(text or ""):
             return random.choice([
                 "这个我还真答不上来 😅 你查到啥了跟我说说",
@@ -1631,6 +1966,107 @@ class Bot(object):
             "在听，你继续～",
             "行，先记下了",
         ])
+
+    def fact_reply(self, text, oid, p):
+        """现实现实事实快答：天气/时间/日期/星期/节日。代码级保证正确，不让 0.5B 瞎编。"""
+        t = (text or "").strip()
+        if not t or len(t) > 40:
+            return None
+        now = dt.datetime.now(TZ)
+
+        # —— 天气 ——
+        weather_kw = re.search(r"天气|气温|温度|下雨|下雪|冷不冷|热不热|多少度|几度", t)
+        if weather_kw and (re.search(r"[?？]|吗|呢|怎么样|咋样|如何|多少度|几度|冷不冷|热不热|下雨|下雪", t)
+                           or t in ("天气", "今天天气", "明天天气")):
+            if re.search(r"天气(真|太|挺|很)(好|不错|棒|舒服)", t):
+                return None  # 「天气真好」是感叹，不抢话
+            city = None
+            m = re.search(r"([\u4e00-\u9fa5]{2,5})(?:今天|明天|后天)?(?:的)?(?:天气|气温|温度|冷不冷|热不热|下雨|下雪)", t)
+            if m:
+                c = m.group(1)
+                if c not in ("今天", "明天", "后天", "昨天", "现在", "这边", "那边", "我们", "你们",
+                             "他们", "这个", "那个", "什么", "群里", "帮我", "看看", "查一下", "这边"):
+                    city = c
+            if not city:
+                city = p.get("city")
+            if not city:
+                p["ask_city_ts"] = time.time()
+                self.mem.dirty = True
+                return "你在哪个城市呀？说一声我记下来，以后问天气我直接报"
+            return self.weather_answer(city)
+
+        # —— 等用户报城市（上一轮问了「哪个城市」）——
+        ask_ts = float(p.get("ask_city_ts") or 0)
+        if ask_ts and time.time() - ask_ts < 600:
+            m = re.match(r"^(?:我在|在)?([\u4e00-\u9fa5]{2,6})[呀啊呢吧!！。.\s]*$", t)
+            if m and m.group(1) not in ("不知道", "你呢", "你说呢", "随便", "忘了"):
+                city = m.group(1)
+                p["city"] = city
+                p["ask_city_ts"] = 0
+                self.mem.dirty = True
+                return self.weather_answer(city)
+
+        # —— 节日 ——
+        if re.search(r"(什么|啥|哪个)\s*(节|节日|日子)", t):
+            offset = 0
+            label = "今天"
+            if "昨天" in t:
+                offset, label = -1, "昨天"
+            elif "前天" in t:
+                offset, label = -2, "前天"
+            elif "明天" in t:
+                offset, label = 1, "明天"
+            elif "后天" in t:
+                offset, label = 2, "后天"
+            d = (now + dt.timedelta(days=offset)).date()
+            nm = festival_of(d)
+            if nm:
+                return label + "（" + str(d.month) + "月" + str(d.day) + "日）是" + nm + "呀"
+            return label + "（" + str(d.month) + "月" + str(d.day) + "日）不是啥节日，普通一天"
+
+        # —— 时间 / 日期 / 星期 ——
+        if re.search(r"现在(是)?(什么|几)(时候|时间)了?|什么时候了[?？]*$|几点了|几号了|今天(是)?(几月几(号|日)|几号|星期几|周几|礼拜几)", t) \
+                or t in ("今天几号", "今天星期几", "今天周几", "几点了", "现在几点"):
+            return "现在是 " + str(now.month) + "月" + str(now.day) + "日 星期" + \
+                   "一二三四五六日"[now.weekday()] + " " + now.strftime("%H:%M")
+
+        m = re.search(r"(昨天|明天|前天|后天)(是)?(星期几|周几|礼拜几|几号|几月几[号日]|什么日子)", t)
+        if m:
+            off = {"前天": -2, "昨天": -1, "明天": 1, "后天": 2}[m.group(1)]
+            dd = (now + dt.timedelta(days=off)).date()
+            if "号" in m.group(3) or "月" in m.group(3) or "日子" in m.group(3):
+                return m.group(1) + "是" + str(dd.month) + "月" + str(dd.day) + "日"
+            return m.group(1) + "是星期" + "一二三四五六日"[dd.weekday()]
+
+        # 节日反查：春节什么时候
+        m = re.search(r"([\u4e00-\u9fa5]{1,4}(?:节|除夕|元旦|圣诞|情人节|万圣夜|跨年))(?:是)?(?:什么时候|是哪天|几月几[号日]|还有多久)", t)
+        if m:
+            nm = m.group(1)
+            for y in range(now.year, now.year + 3):
+                for key, val in LUNAR_FESTIVALS.items():
+                    if key.startswith(str(y)) and val == nm:
+                        mmdd = key[5:]
+                        parts = mmdd.split("-")
+                        return nm + "是" + str(y) + "年" + str(int(parts[0])) + "月" + str(int(parts[1])) + "日"
+                for (mo, dy), val in FIXED_FESTIVALS.items():
+                    if val == nm or (nm.endswith("节") and val == nm):
+                        return nm + "是" + str(mo) + "月" + str(dy) + "日"
+            return None
+
+        return None
+
+    def weather_answer(self, city):
+        cache = getattr(self, "_wcache", None)
+        if cache is None:
+            cache = self._wcache = {}
+        hit = cache.get(city)
+        if hit and time.time() - hit[0] < 600:
+            return hit[1]
+        ans = weather_text(city)
+        if not ans:
+            return "天气服务这会儿没连上，" + city + "的天气等会儿再问我～"
+        cache[city] = (time.time(), ans)
+        return ans
 
     def quick_reply(self, text, only_rules=False):
         """高频寒暄/群务快答：0.1s 本地命中即回；only_rules=True 时只认规则表不兜底。"""
@@ -1668,7 +2104,7 @@ class Bot(object):
               "加了满了，放手干，等你报捷 😄"], None),
             (r"^(陪我聊|聊聊天|陪聊|来聊会儿|唠唠)[!！~～。\s]*$",
              ["来呀～今天碰上啥新鲜事了", "我在，想聊啥就开个头"], None),
-            (r"^(在干嘛|干嘛呢|忙吗|忙不忙)[!！~～。\s?？]*$",
+            (r"^(你)?(在干嘛|干嘛呢|在忙吗|忙吗|忙不忙)[!！~～。\s?？]*$",
              ["正等你喊我呢，咋啦", "没忙，你一句话我就冒出来了"], None),
             (r"^(新年快乐|元旦快乐|新年好|元旦好)[!！~～。\s]*$",
              ["新年快乐呀，今年顺顺当当 🥳", "元旦快乐～新的一年一起冲 🎉"], None),
@@ -1676,8 +2112,6 @@ class Bot(object):
              ["还没呢，正琢磨吃啥～你呢？", "别光顾着忙，先垫两口再干活"], None),
             (r"^(几点了|现在几点|今天几号|今天星期几|周几)[!！~～。\s?？]*$",
              ["现在是 " + now.strftime("%m月%d日 %H:%M") + "，星期" + "一二三四五六日"[now.weekday()]], None),
-            (r"^(天气|今天天气|下雨吗|热不热|冷不冷)[!！~～。\s?？]*$",
-             ["我这儿看不见窗外 😄 出门瞄一眼，穿舒服点就行"], None),
             (r"^(晚安|拜拜|再见|先下了|溜了|撤了)[!！~～。\s]*$",
              ["回头再聊 👋", "去吧，我在这儿等你"], None),
             (r"^(好耶|太棒了|nice|牛|厉害|绝了|可以啊)[!！~～。\s]*$",
@@ -1855,6 +2289,24 @@ class Bot(object):
             self.mem.flush()
         except Exception as e:
             log("HANDLE ERR " + type(e).__name__ + " " + str(e)[:120])
+
+
+def extract_quote(d):
+    """从事件体抽引用消息正文：msg_elements 里 message_type=103 的元素，
+    其嵌套 msg_elements[0].content 是被引用的正文；失败返回空串。"""
+    try:
+        for el in (d.get("msg_elements") or []):
+            if int(el.get("message_type") or 0) == 103:
+                sub = el.get("msg_elements") or []
+                if sub:
+                    q = str(sub[0].get("content") or "").strip()
+                else:
+                    q = str(el.get("content") or "").strip()
+                if q:
+                    return q[:80]
+    except Exception:
+        pass
+    return ""
 
 
 def msgid_safe(msg_id):
